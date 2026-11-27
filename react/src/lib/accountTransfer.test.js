@@ -147,6 +147,100 @@ test('multiple credential files load together and reject duplicate or mixed file
   assert.equal((await loader.loadMany([file('a', official('u1'))])).source.kind, 'credential');
 });
 
+const textFile = (name, text) => ({ name, size: new TextEncoder().encode(text).length, text: async () => text });
+const jsonl = (...uids) => uids.map(uid => JSON.stringify(official(uid))).join('\n');
+
+test('JSONL txt imports ten accounts through the existing preview and selected-import flow', async () => {
+  const uids = Array.from({ length: 10 }, (_, i) => `offline-${i + 1}`);
+  const loaded = await createAccountImportFileLoader().loadMany([textFile('accounts.txt', jsonl(...uids))]);
+  assert.equal(loaded.error, '');
+  assert.equal(loaded.source.kind, 'credentials');
+  assert.deepEqual(loaded.source.sources.map(source => source.credential.account.uid), uids);
+  const calls = [];
+  const post = async (path, body) => {
+    const uid = JSON.parse(body.credential_json).account.uid;
+    calls.push({ path, uid, growth: body.run_growth_tasks });
+    return path.endsWith('/preview') ? { accounts: [{ uid, exists: false }] } : { results: [{ uid, ok: true }] };
+  };
+  const preview = await runMultiAccountImport(post, loaded.source.sources, {});
+  assert.equal(preview.count, 10);
+  const imported = await runMultiAccountImport(post, loaded.source.sources, {}, ['offline-2', 'offline-9']);
+  assert.equal(imported.success, 2);
+  assert.deepEqual(calls.slice(10).map(call => call.uid), ['offline-2', 'offline-9']);
+  assert.ok(calls.every(call => call.growth === false));
+});
+
+test('JSONL supports BOM, CRLF, blank lines, mixed files and a single-account BOM file', async () => {
+  const loader = createAccountImportFileLoader();
+  const text = `\uFEFF\r\n${JSON.stringify(official('u1'))}\r\n \t\r\n${JSON.stringify(official('u2'))}\r\n`;
+  const loaded = await loader.loadMany([textFile('accounts.txt', text), file('single.json', official('u3'))]);
+  assert.equal(loaded.error, '');
+  assert.deepEqual(loaded.source.sources.map(source => source.credential.account.uid), ['u1', 'u2', 'u3']);
+  const single = await loader.load(textFile('single.txt', `\uFEFF${JSON.stringify(official('single'))}\r\n`));
+  assert.equal(single.source.kind, 'credential');
+  assert.equal(single.source.credentialJSON.startsWith('\uFEFF'), false);
+});
+
+test('JSONL retains per-line raw metadata without rounding large integers', async () => {
+  const originalLine = ' {"auth":{"accessToken":"fake"},"account":{"uid":"offline"},"vendor_counter":9007199254740993} ';
+  const loaded = await createAccountImportFileLoader().load(textFile('accounts.jsonl', `${originalLine}\n${JSON.stringify(official('u2'))}`));
+  const request = buildAccountImportRequest(loaded.source.sources[0], '', ['offline']);
+  assert.equal(request.credential_json, originalLine);
+  assert.equal('credential' in request, false);
+  assert.match(request.credential_json, /9007199254740993/);
+});
+
+test('JSONL rejects an invalid line atomically, reports its physical line and hides credentials', async () => {
+  const loader = createAccountImportFileLoader();
+  for (const invalidLine of ['{"accessToken":"never-display-this"', '{"auth":{"accessToken":"never-display-this"},"account":{}}', JSON.stringify(bundle)]) {
+    const loaded = await loader.load(textFile('accounts.txt', `${JSON.stringify(official('u1'))}\n\n${invalidLine}`));
+    assert.equal(loaded.source, null);
+    assert.match(loaded.error, /第 3 行/);
+    assert.equal(loaded.error.includes('never-display-this'), false);
+    assert.equal(loaded.error.includes('fake-ciphertext'), false);
+  }
+  const array = await loader.load(textFile('array.json', JSON.stringify([official('u1'), official('u2')])));
+  assert.equal(array.source, null);
+});
+
+test('JSONL rejects duplicate UIDs within one file and across selected files', async () => {
+  const loader = createAccountImportFileLoader();
+  assert.match((await loader.load(textFile('duplicate.txt', jsonl('u1', 'u1')))).error, /重复/);
+  assert.match((await loader.load(textFile('whitespace.txt', jsonl('u1', ' u1 ')))).error, /重复/);
+  const duplicate = await loader.loadMany([textFile('accounts.txt', jsonl('u1', 'u2')), file('single', official('u2'))]);
+  assert.equal(duplicate.source, null);
+  assert.match(duplicate.error, /重复/);
+  const mixed = await loader.loadMany([textFile('accounts.txt', jsonl('u1', 'u2')), file('encrypted', bundle)]);
+  assert.match(mixed.error, /单独选择/);
+});
+
+test('JSONL enforces 1000 accounts per selection and 64 KiB per UTF-8 credential', async () => {
+  const loader = createAccountImportFileLoader();
+  const uids = Array.from({ length: 1000 }, (_, i) => `offline-${i}`);
+  const thousand = textFile('accounts.txt', jsonl(...uids));
+  assert.equal((await loader.load(thousand)).source.sources.length, 1000);
+  assert.match((await loader.load(textFile('too-many.txt', jsonl(...uids, 'overflow')))).error, /1000/);
+  let extraRead = false;
+  const combined = await loader.loadMany([thousand, file('extra.json', official('extra')), { name: 'unread', size: 1, text: async () => { extraRead = true; return '{}'; } }]);
+  assert.equal(combined.source, null);
+  assert.match(combined.error, /1000/);
+  assert.equal(extraRead, false);
+  const large = { ...official('large'), vendor_text: '汉'.repeat(22000) };
+  const oversized = await loader.load(textFile('large.txt', `${JSON.stringify(official('small'))}\n${JSON.stringify(large)}`));
+  assert.equal(oversized.source, null);
+  assert.match(oversized.error, /第 2 行.*64 KiB/);
+});
+
+test('an outdated JSONL file read cannot replace the current selection', async () => {
+  const loader = createAccountImportFileLoader();
+  const waiting = deferred();
+  const old = loader.loadMany([{ name: 'old.txt', size: 100, text: () => waiting.promise }]);
+  const current = await loader.loadMany([textFile('current.txt', jsonl('current-1', 'current-2'))]);
+  waiting.resolve(jsonl('old-1', 'old-2'));
+  assert.equal(await old, null);
+  assert.deepEqual(current.source.sources.map(source => source.credential.account.uid), ['current-1', 'current-2']);
+});
+
 test('multiple imports preview each credential and stop after uncertain write', async () => {
   const sources = (await createAccountImportFileLoader().loadMany([file('a', official('u1')), file('b', official('u2')), file('c', official('u3'))])).source.sources;
   const calls = [];

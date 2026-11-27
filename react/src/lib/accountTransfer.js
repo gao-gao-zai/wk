@@ -73,6 +73,51 @@ export function accountImportDeviceLabel(account) {
   return '设备信息待确认';
 }
 
+function combineAccountImportSources(sources) {
+  const flattened = sources.flatMap(source => source.kind === 'credentials' ? source.sources : [source]);
+  if (flattened.length === 1) return flattened[0];
+  if (flattened.some(source => source.kind !== 'credential')) {
+    throw new Error('批量导入仅支持官方凭据；加密迁移文件请单独选择');
+  }
+  if (flattened.length > 1000) throw new Error('每批最多导入 1000 个账号，请分批选择');
+  const uids = flattened.map(source => source.credential.account.uid.trim());
+  if (new Set(uids).size !== uids.length) throw new Error('所选文件包含重复账号 UID，请检查后重新选择');
+  return { kind: 'credentials', sources: flattened };
+}
+
+function parseAccountImportText(rawText) {
+  const text = rawText.replace(/^\uFEFF/, '');
+  let content;
+  try { content = JSON.parse(text); }
+  catch {
+    const rows = [];
+    for (const [index, line] of text.split(/\r\n|\n|\r/).entries()) {
+      if (!line.trim()) continue;
+      if (rows.length === 1000) throw new Error('每批最多导入 1000 个账号，请分批选择');
+      rows.push({ line, number: index + 1 });
+    }
+    if (rows.length < 2) throw new Error('文件不是有效的 JSON 账号文件');
+    const sources = rows.map(({ line, number }) => {
+      let entry;
+      try { entry = JSON.parse(line); }
+      catch { throw new Error(`第 ${number} 行不是有效的 JSON 账号文件`); }
+      let source;
+      try { source = identifyAccountImport(entry); }
+      catch { throw new Error(`第 ${number} 行须为官方 auth/account 凭据 JSON`); }
+      if (source.kind !== 'credential') throw new Error(`第 ${number} 行须为官方 auth/account 凭据 JSON；加密迁移文件请单独选择`);
+      if (new TextEncoder().encode(line).length > ACCOUNT_CREDENTIAL_MAX_BYTES) {
+        throw new Error(`第 ${number} 行的官方凭据超过 64 KiB`);
+      }
+      // Send each original line unchanged so extended metadata keeps its precision.
+      return { ...source, credentialJSON: line };
+    });
+    return combineAccountImportSources(sources);
+  }
+  const source = identifyAccountImport(content);
+  if (source.kind === 'credential') source.credentialJSON = text;
+  return source;
+}
+
 // Only the most recently selected file may update the dialog, including errors.
 export function createAccountImportFileLoader() {
   let revision = 0;
@@ -83,32 +128,31 @@ export function createAccountImportFileLoader() {
       const list = Array.from(files);
       if (!list.length || list.length > 1000) return { source: null, fileName: '', error: '请选择 1–1000 个账号文件' };
       const loaded = [];
+      let accountCount = 0;
       for (const file of list) {
         const result = await createAccountImportFileLoader().load(file);
         if (current !== revision) return null;
         if (result.error) return { source: null, fileName: file.name, error: `${file.name}：${result.error}` };
+        accountCount += result.source.kind === 'credentials' ? result.source.sources.length : 1;
+        if (accountCount > 1000) return { source: null, fileName: '', error: '每批最多导入 1000 个账号，请分批选择' };
         loaded.push(result.source);
       }
-      if (loaded.length === 1) return { source: loaded[0], fileName: list[0].name, error: '' };
-      if (loaded.some(source => source.kind !== 'credential')) return { source: null, fileName: '', error: '多文件导入仅支持官方凭据；加密迁移文件请单独选择' };
-      const uids = loaded.map(source => source.credential.account.uid.trim());
-      if (new Set(uids).size !== uids.length) return { source: null, fileName: '', error: '所选文件包含重复账号 UID，请检查后重新选择' };
-      return { source: { kind: 'credentials', sources: loaded }, fileName: `已选择 ${list.length} 个账号文件`, error: '' };
+      try {
+        return { source: combineAccountImportSources(loaded), fileName: list.length === 1 ? list[0].name : `已选择 ${list.length} 个账号文件`, error: '' };
+      } catch (error) {
+        return { source: null, fileName: '', error: error.message };
+      }
     },
     async load(file) {
       const current = ++revision;
       let result;
       try {
         if (file.size > ACCOUNT_IMPORT_MAX_BYTES) throw new Error('文件超过 16 MiB，请分批导出。');
-        let content, rawText;
-        try { rawText = await file.text(); content = JSON.parse(rawText); }
-        catch (error) {
-          // JSON.parse errors can quote credential text. Never display them.
-          throw new Error(error instanceof SyntaxError ? '文件不是有效的 JSON 账号文件' : '无法读取账号文件，请重新选择');
-        }
-        const source = identifyAccountImport(content);
+        let rawText;
+        try { rawText = await file.text(); }
+        catch { throw new Error('无法读取账号文件，请重新选择'); }
+        const source = parseAccountImportText(rawText);
         if (source.kind === 'credential' && file.size > ACCOUNT_CREDENTIAL_MAX_BYTES) throw new Error('单个官方凭据文件超过 64 KiB');
-        if (source.kind === 'credential') source.credentialJSON = rawText;
         result = { source, fileName: file.name, error: '' };
       } catch (error) {
         result = { source: null, fileName: file.name, error: error.message };
