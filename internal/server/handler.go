@@ -4231,6 +4231,10 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	}
 	chatBody, stream, err, requestDoc := responsesToChat(body)
 	if err != nil {
+		if errors.Is(err, upstream.ErrInvalidToolHistory) {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_tool_history", "tool call history is incomplete or out of sequence")
+			return
+		}
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
@@ -4490,7 +4494,9 @@ func responsesToChat(raw []byte) ([]byte, bool, error, map[string]any) {
 		msgs = append(msgs, map[string]any{"role": "system", "content": s})
 	}
 	if input, ok := in["input"]; ok {
-		appendResponseInput(&msgs, input)
+		if err := appendResponseInput(&msgs, input); err != nil {
+			return nil, false, err, in
+		}
 	}
 	if len(msgs) == 0 {
 		return nil, false, fmt.Errorf("input is required"), in
@@ -4517,10 +4523,38 @@ func responsesToChat(raw []byte) ([]byte, bool, error, map[string]any) {
 	return out, stream, err, in
 }
 
-func appendResponseInput(msgs *[]map[string]any, input any) {
+func appendResponseInput(msgs *[]map[string]any, input any) error {
+	// Commit only after all items have been checked. A rejected reasoning item
+	// must not leave a partially converted history in a caller's slice.
+	destination := msgs
+	pending := append([]map[string]any(nil), (*msgs)...)
+	msgs = &pending
 	appendOne := func(role string, content any) {
 		if content != nil && content != "" {
 			*msgs = append(*msgs, map[string]any{"role": role, "content": content})
+		}
+	}
+	appendMessage := func(role string, content any, source map[string]any) {
+		message := map[string]any{"role": role}
+		if content != nil {
+			message["content"] = content
+		}
+		for _, key := range []string{"name", "refusal"} {
+			if value, exists := source[key]; exists {
+				message[key] = value
+			}
+		}
+		if role == "assistant" {
+			// phase participates in tool-turn compatibility checks and is removed
+			// by upstream normalization before sending the Chat request.
+			for _, key := range []string{"phase", "reasoning_content", "reasoning"} {
+				if value, exists := source[key]; exists {
+					message[key] = value
+				}
+			}
+		}
+		if content != nil && content != "" || message["reasoning_content"] != nil || message["reasoning"] != nil || message["refusal"] != nil {
+			*msgs = append(*msgs, message)
 		}
 	}
 	switch v := input.(type) {
@@ -4543,10 +4577,15 @@ func appendResponseInput(msgs *[]map[string]any, input any) {
 				args, _ := m["arguments"].(string)
 				if callID != "" && name != "" {
 					call := map[string]any{"id": callID, "type": "function", "function": map[string]any{"name": name, "arguments": args}}
-					if n := len(*msgs); n > 0 && (*msgs)[n-1]["role"] == "assistant" {
+					if n := len(*msgs); n > 0 && (*msgs)[n-1]["role"] == "assistant" && (*msgs)[n-1]["phase"] != "final_answer" {
 						last := (*msgs)[n-1]
 						calls, _ := last["tool_calls"].([]any)
-						last["tool_calls"] = append(calls, call)
+						updated := make(map[string]any, len(last)+1)
+						for key, value := range last {
+							updated[key] = value
+						}
+						updated["tool_calls"] = append(append(make([]any, 0, len(calls)+1), calls...), call)
+						(*msgs)[n-1] = updated
 					} else {
 						*msgs = append(*msgs, map[string]any{"role": "assistant", "content": "", "tool_calls": []any{call}})
 					}
@@ -4576,9 +4615,23 @@ func appendResponseInput(msgs *[]map[string]any, input any) {
 				// reasoning_content，与 chat 多轮回放的形状对齐；无文本时跳过，
 				// 不产生空消息。注意不能走默认分支——那会把它当 user 文本
 				// 混进上下文，污染角色序列。
-				if text := responseReasoningText(m); text != "" {
-					*msgs = append(*msgs, map[string]any{"role": "assistant", "reasoning_content": text})
+				source := make(map[string]any, len(m)+1)
+				for key, value := range m {
+					source[key] = value
 				}
+				if text := responseReasoningText(m); text != "" {
+					explicit, ok := source["reasoning_content"].(string)
+					if raw := source["reasoning_content"]; raw != nil && !ok {
+						return fmt.Errorf("%w: unsupported_reasoning_shape", upstream.ErrInvalidToolHistory)
+					}
+					if explicit != "" && explicit != text {
+						return fmt.Errorf("%w: conflicting_reasoning_sources", upstream.ErrInvalidToolHistory)
+					}
+					if explicit == "" {
+						source["reasoning_content"] = text
+					}
+				}
+				appendMessage("assistant", nil, source)
 				continue
 			}
 			role, _ := m["role"].(string)
@@ -4586,25 +4639,26 @@ func appendResponseInput(msgs *[]map[string]any, input any) {
 				role = "user"
 			}
 			if content, ok := m["content"].(string); ok {
-				appendOne(role, content)
+				appendMessage(role, content, m)
 				continue
 			}
 			if content, ok := m["content"].([]any); ok {
-				appendOne(role, responseContentToChat(content))
+				appendMessage(role, responseContentToChat(content), m)
 				continue
 			}
 			if text, ok := m["text"].(string); ok {
-				appendOne(role, text)
+				appendMessage(role, text, m)
+			} else if role == "assistant" {
+				appendMessage(role, nil, m)
 			}
 		}
 	case map[string]any:
-		role, _ := v["role"].(string)
-		if role == "" {
-			role = "user"
+		if err := appendResponseInput(msgs, []any{v}); err != nil {
+			return err
 		}
-		text, _ := v["content"].(string)
-		appendOne(role, text)
 	}
+	*destination = *msgs
+	return nil
 }
 
 // responseReasoningText 提取思考 item 的文本：兼容 content[].text
@@ -4650,6 +4704,14 @@ func responseReasoningText(item map[string]any) string {
 
 func responseContentToChat(content []any) []any {
 	out := make([]any, 0, len(content))
+	copyPart := func(part map[string]any, typ string) map[string]any {
+		converted := make(map[string]any, len(part))
+		for key, value := range part {
+			converted[key] = value
+		}
+		converted["type"] = typ
+		return converted
+	}
 	for _, raw := range content {
 		part, ok := raw.(map[string]any)
 		if !ok {
@@ -4658,30 +4720,38 @@ func responseContentToChat(content []any) []any {
 		typ, _ := part["type"].(string)
 		switch typ {
 		case "input_text", "output_text", "text":
-			if text, _ := part["text"].(string); text != "" {
-				out = append(out, map[string]any{"type": "text", "text": text})
+			if _, ok := part["text"].(string); ok {
+				out = append(out, copyPart(part, "text"))
 			}
 		case "input_image", "image_url":
+			converted := copyPart(part, "image_url")
 			if imageURL, ok := part["image_url"].(string); ok && imageURL != "" {
 				image := map[string]any{"url": imageURL}
 				if detail, _ := part["detail"].(string); detail != "" {
 					image["detail"] = detail
 				}
-				out = append(out, map[string]any{"type": "image_url", "image_url": image})
+				converted["image_url"] = image
+				delete(converted, "detail")
 			} else if imageURL, ok := part["image_url"].(map[string]any); ok {
-				out = append(out, map[string]any{"type": "image_url", "image_url": imageURL})
+				converted["image_url"] = imageURL
 			} else if fileID, _ := part["file_id"].(string); fileID != "" {
 				// Some compatible providers accept uploaded image IDs in the
 				// image_url object even though the field name is historical.
-				out = append(out, map[string]any{"type": "image_url", "image_url": map[string]any{"file_id": fileID}})
+				converted["image_url"] = map[string]any{"file_id": fileID}
+				delete(converted, "file_id")
 			} else {
 				// Preserve malformed image parts so the chat-path validator can
 				// return a deterministic invalid_image error instead of silently
 				// dropping the content.
-				out = append(out, map[string]any{"type": "image_url", "image_url": map[string]any{}})
+				converted["image_url"] = map[string]any{}
 			}
+			out = append(out, converted)
 		case "input_audio", "audio":
 			audio, _ := part["input_audio"].(map[string]any)
+			if typ == "input_audio" && len(audio) > 0 {
+				out = append(out, copyPart(part, "input_audio"))
+				continue
+			}
 			if audio == nil {
 				audio, _ = part["audio"].(map[string]any)
 			}
@@ -4689,15 +4759,29 @@ func responseContentToChat(content []any) []any {
 				audio = selectFields(part, "data", "format")
 			}
 			if len(audio) > 0 {
-				out = append(out, map[string]any{"type": "input_audio", "input_audio": audio})
+				converted := copyPart(part, "input_audio")
+				converted["input_audio"] = audio
+				delete(converted, "audio")
+				delete(converted, "data")
+				delete(converted, "format")
+				out = append(out, converted)
 			}
 		case "input_file", "file":
 			file, _ := part["file"].(map[string]any)
+			if typ == "file" && len(file) > 0 {
+				out = append(out, copyPart(part, "file"))
+				continue
+			}
 			if file == nil {
 				file = selectFields(part, "file_id", "file_data", "filename")
 			}
 			if len(file) > 0 {
-				out = append(out, map[string]any{"type": "file", "file": file})
+				converted := copyPart(part, "file")
+				converted["file"] = file
+				delete(converted, "file_id")
+				delete(converted, "file_data")
+				delete(converted, "filename")
+				out = append(out, converted)
 			}
 		}
 	}
@@ -5190,12 +5274,6 @@ func (w *responsesStreamWriter) complete() error {
 		call := w.calls[index]
 		item := map[string]any{"id": call.id, "type": "function_call", "status": "completed", "call_id": call.id, "name": call.name, "arguments": call.args.String()}
 		output[call.index] = item
-		if err := w.emit("response.function_call_arguments.done", map[string]any{"type": "response.function_call_arguments.done", "response_id": w.id, "item_id": call.id, "output_index": call.index, "arguments": call.args.String()}); err != nil {
-			return err
-		}
-		if err := w.emit("response.output_item.done", map[string]any{"type": "response.output_item.done", "response_id": w.id, "output_index": call.index, "item": item}); err != nil {
-			return err
-		}
 	}
 	status := "completed"
 	response := map[string]any{"id": w.id, "object": "response", "status": status, "model": w.model, "output": output, "output_text": text}
@@ -5222,24 +5300,29 @@ func (w *responsesStreamWriter) complete() error {
 		}
 		responseHistoryResult(response, w.onComplete(w.id, assistant))
 	}
-	if w.reasoningStarted {
-		// 思考收尾：done 事件先行（顺序与到达顺序一致：思考在正文之前），
-		// item.done 同时携带完整的 content 数组，供只读终态的客户端消费。
-		if err := w.emit("response.reasoning_text.done", map[string]any{"type": "response.reasoning_text.done", "response_id": w.id, "item_id": w.reasoningItemID(), "output_index": w.reasoningIndex, "content_index": 0, "text": reasoning}); err != nil {
-			return err
+	// Finish each item in its allocated output slot. Clients that append items
+	// on output_item.done must see the same order as response.completed.output.
+	for index, raw := range output {
+		item := raw.(map[string]any)
+		itemID := item["id"]
+		switch item["type"] {
+		case "function_call":
+			if err := w.emit("response.function_call_arguments.done", map[string]any{"type": "response.function_call_arguments.done", "response_id": w.id, "item_id": itemID, "output_index": index, "arguments": item["arguments"]}); err != nil {
+				return err
+			}
+		case "reasoning":
+			if err := w.emit("response.reasoning_text.done", map[string]any{"type": "response.reasoning_text.done", "response_id": w.id, "item_id": itemID, "output_index": index, "content_index": 0, "text": reasoning}); err != nil {
+				return err
+			}
+		case "message":
+			if err := w.emit("response.output_text.done", map[string]any{"type": "response.output_text.done", "response_id": w.id, "item_id": itemID, "output_index": index, "content_index": 0, "text": text}); err != nil {
+				return err
+			}
+			if err := w.emit("response.content_part.done", map[string]any{"type": "response.content_part.done", "response_id": w.id, "item_id": itemID, "output_index": index, "content_index": 0, "part": map[string]any{"type": "output_text", "text": text, "annotations": []any{}}}); err != nil {
+				return err
+			}
 		}
-		if err := w.emit("response.output_item.done", map[string]any{"type": "response.output_item.done", "response_id": w.id, "output_index": w.reasoningIndex, "item": reasoningOutputItem(w.reasoningItemID(), reasoning)}); err != nil {
-			return err
-		}
-	}
-	if w.textStarted {
-		if err := w.emit("response.output_text.done", map[string]any{"type": "response.output_text.done", "response_id": w.id, "item_id": w.id + "-item", "output_index": w.textIndex, "content_index": 0, "text": text}); err != nil {
-			return err
-		}
-		if err := w.emit("response.content_part.done", map[string]any{"type": "response.content_part.done", "response_id": w.id, "item_id": w.id + "-item", "output_index": w.textIndex, "content_index": 0, "part": map[string]any{"type": "output_text", "text": text, "annotations": []any{}}}); err != nil {
-			return err
-		}
-		if err := w.emit("response.output_item.done", map[string]any{"type": "response.output_item.done", "response_id": w.id, "output_index": w.textIndex, "item": map[string]any{"id": w.id + "-item", "type": "message", "status": "completed", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": text, "annotations": []any{}}}}}); err != nil {
+		if err := w.emit("response.output_item.done", map[string]any{"type": "response.output_item.done", "response_id": w.id, "output_index": index, "item": item}); err != nil {
 			return err
 		}
 	}
@@ -5381,6 +5464,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	resolved, identityErr := h.resolveSession(bodyDoc, r)
 	if identityErr != nil {
+		if errors.Is(identityErr, upstream.ErrInvalidToolHistory) {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_tool_history", "tool call history is incomplete or out of sequence")
+			st.status = http.StatusBadRequest
+			setRequestError(st, "invalid_tool_history", "tool call history is incomplete or out of sequence")
+			return
+		}
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", identityErr.Error())
 		st.status = http.StatusBadRequest
 		return
@@ -5391,6 +5480,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	preparedBody, err := h.preparePromptBody(bodyDoc, r)
 	if err != nil {
+		if errors.Is(err, upstream.ErrInvalidToolHistory) {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_tool_history", "tool call history is incomplete or out of sequence")
+			st.status = http.StatusBadRequest
+			setRequestError(st, "invalid_tool_history", "tool call history is incomplete or out of sequence")
+			return
+		}
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		st.status = http.StatusBadRequest
 		setRequestError(st, "invalid_request", err.Error())

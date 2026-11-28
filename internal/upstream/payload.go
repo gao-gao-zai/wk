@@ -88,9 +88,14 @@ func prepareBodyFromMap(obj map[string]any, sanitize bool, efforts map[string][]
 	// developer→system 已完成，插入物按最终角色参与重排。
 	if msgs, ok := obj["messages"].([]any); ok {
 		msgs, _ = mergeAdjacentAssistantCalls(msgs)
+		var err error
+		msgs, _, err = mergeToolHistoryFragments(msgs)
+		if err != nil {
+			return nil, err
+		}
 		msgs, _ = repackToolResultBlocks(msgs)
 		msgs, _ = cleanupOrphanToolCalls(msgs)
-		obj["messages"] = msgs
+		obj["messages"] = stripToolHistoryPhases(msgs)
 	}
 	backfillReasoningContent(obj)
 	// Codex 兼容改写放在角色映射之后：developer→system 已完成，system

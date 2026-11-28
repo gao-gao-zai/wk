@@ -22,6 +22,14 @@ func mergeAdjacentAssistantCalls(messages []any) ([]any, bool) {
 			out = append(out, raw)
 			continue
 		}
+		if previous["phase"] == "final_answer" || current["phase"] == "final_answer" {
+			out = append(out, raw)
+			continue
+		}
+		if validateToolHistoryFragment(previous) != nil || validateToolHistoryFragment(current) != nil {
+			out = append(out, raw)
+			continue
+		}
 		merged := make(map[string]any, len(previous)+len(current))
 		for key, value := range previous {
 			merged[key] = value
@@ -39,7 +47,7 @@ func mergeAdjacentAssistantCalls(messages []any) ([]any, bool) {
 			if value == nil {
 				continue
 			}
-			if key == "content" || key == "reasoning_content" {
+			if key == "content" || key == "reasoning_content" || key == "reasoning" {
 				joined, ok := joinAssistantContent(old, value)
 				if !ok {
 					compatible = false
