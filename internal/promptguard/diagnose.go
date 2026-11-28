@@ -418,6 +418,8 @@ func probeReason(r ProbeResult) string {
 	switch r.Reason {
 	case "no_available_account":
 		return "原请求允许范围内没有可用账号，未发送上游请求"
+	case "account_pool_unavailable":
+		return "账号池共享存储不可用，未发送上游请求"
 	case "selected_account_unavailable":
 		return "本次选定账号已不可用，未中途换号"
 	case "account_scope_changed":

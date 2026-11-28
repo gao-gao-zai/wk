@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"sort"
 	"sync"
 	"time"
 
+	"workbuddy2api/internal/auth"
+	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/promptguard"
 	"workbuddy2api/internal/upstream"
 )
@@ -91,6 +94,9 @@ func (h *Handler) promptSession(parent context.Context, item promptguard.Case) p
 	waitCtx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	for {
+		if h.cfg.Pool.SharedError() != nil {
+			return failed("account_pool_unavailable")
+		}
 		allow, _, _ = h.promptAccountAllow(item)
 		selection.ScopeCount = 0
 		for _, uid := range h.cfg.Pool.UIDs() {
@@ -109,14 +115,41 @@ func (h *Handler) promptSession(parent context.Context, item promptguard.Case) p
 			}
 		}
 		selection.AvailableCount = len(ready)
+		if h.cfg.Pool.SharedError() != nil {
+			return failed("account_pool_unavailable")
+		}
 		if waitCtx.Err() != nil {
 			return failed("no_available_account")
 		}
-		acct := h.cfg.Pool.PickAndAcquireForModelAllow(item.Model, nil, ready)
+		var acct *auth.Auth
+		var release func()
+		if h.cfg.Pool.SharedEnabled() {
+			var lease pool.Lease
+			var err error
+			acct, lease, err = h.cfg.Pool.AcquireShared(item.Model, pool.RouteRequest{}, nil, ready, "", false)
+			if err != nil {
+				return failed("account_pool_unavailable")
+			}
+			release = func() {
+				if err := h.cfg.Pool.ReleaseLease(lease); err != nil {
+					log.Printf("[prompt_guard] shared lease release failed")
+				}
+			}
+		} else {
+			acct = h.cfg.Pool.PickAndAcquireForModelAllow(item.Model, nil, ready)
+			release = func() { h.cfg.Pool.Release(acct.UID) }
+		}
 		if acct != nil {
+			var once sync.Once
+			close := func() { once.Do(release) }
 			current, _, _ := h.promptAccountAllow(item)
-			if (current != nil && !current[acct.UID]) || !h.cfg.Pool.HealthyForModel(acct.UID, item.Model) || acct.NeedsRefresh(h.cfg.RefreshSkew) {
-				h.cfg.Pool.Release(acct.UID)
+			healthy := h.cfg.Pool.HealthyForModel(acct.UID, item.Model)
+			if h.cfg.Pool.SharedError() != nil {
+				close()
+				return failed("account_pool_unavailable")
+			}
+			if waitCtx.Err() != nil || (current != nil && !current[acct.UID]) || !healthy || acct.NeedsRefresh(h.cfg.RefreshSkew) {
+				close()
 			} else {
 				selection.UID = acct.UID
 				selection.Nickname = acct.Snapshot().Nickname
@@ -125,22 +158,33 @@ func (h *Handler) promptSession(parent context.Context, item promptguard.Case) p
 				if kind == "legacy" {
 					selection.Reason = "legacy_original_only"
 				}
-				var once sync.Once
-				close := func() { once.Do(func() { h.cfg.Pool.Release(acct.UID) }) }
 				probe := func(ctx context.Context, messages []promptguard.Message, rewrite bool) (result promptguard.ProbeResult) {
 					attempted := false
 					defer func() { result.RequestAttempted = &attempted }()
 					unknown := func(status int, reason string) promptguard.ProbeResult {
 						return promptguard.ProbeResult{Outcome: "inconclusive", HTTP: status, Reason: reason}
 					}
+					if h.cfg.Pool.SharedError() != nil {
+						return unknown(0, "account_pool_unavailable")
+					}
 					current, _, _ := h.promptAccountAllow(item)
 					if current != nil && !current[acct.UID] {
 						return unknown(0, "account_scope_changed")
 					}
-					if ctx.Err() != nil || !h.cfg.Pool.HealthyForModel(acct.UID, item.Model) {
+					if ctx.Err() != nil {
+						return unknown(0, "selected_account_unavailable")
+					}
+					healthy := h.cfg.Pool.HealthyForModel(acct.UID, item.Model)
+					if h.cfg.Pool.SharedError() != nil {
+						return unknown(0, "account_pool_unavailable")
+					}
+					if !healthy {
 						return unknown(0, "selected_account_unavailable")
 					}
 					a := h.cfg.Pool.AuthByUID(acct.UID)
+					if h.cfg.Pool.SharedError() != nil {
+						return unknown(0, "account_pool_unavailable")
+					}
 					if a == nil {
 						return unknown(0, "selected_account_unavailable")
 					}
@@ -159,6 +203,9 @@ func (h *Handler) promptSession(parent context.Context, item promptguard.Case) p
 					}
 					if err != nil {
 						return unknown(0, "invalid_prompt")
+					}
+					if h.cfg.Pool.SharedError() != nil {
+						return unknown(0, "account_pool_unavailable")
 					}
 					attempted = true
 					rc, status, raw, _, err := h.cfg.Upstream.ChatStreamPreparedWithPolicy(requestCtx, a, body, upstream.StreamPolicy{Total: 45 * time.Second, Idle: 20 * time.Second})
