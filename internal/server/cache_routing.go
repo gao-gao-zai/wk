@@ -192,31 +192,46 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 						}
 					}
 				}
-				acct = c.pickUID(plan.UID, plan.CacheTokens >= 512, tried, allow)
+				// A busy shared plan would otherwise take the authority lock twice:
+				// first to fail a preferred pick, then to register. The queue transaction
+				// also grants immediately if the slot became free in the meantime.
+				if !p.SharedEnabled() || remaining <= 0 || plan.QueueSeconds <= 0 {
+					acct = c.pickUID(plan.UID, plan.CacheTokens >= 512, tried, allow)
+				}
+				borrowed := false
 				if c.authorityErr != nil {
 					return nil, c.authorityErr
 				}
 				if acct == nil && remaining > 0 {
 					start := time.Now()
 					waitCtx, cancel := context.WithTimeout(ctx, remaining)
+					alternatives := queueAlternatives(start, remaining, plan, plans, cfg, states, tried)
+					var lease pool.Lease
 					var waitErr error
-					if p.SharedEnabled() {
-						var lease pool.Lease
-						acct, lease, waitErr = p.WaitAcquireShared(waitCtx, plan.UID, c.model, cfg.MaxPending, cfg.MaxPendingTotal, c.request(plan.CacheTokens >= 512), tried, allow, c.recheck)
-						if acct != nil {
-							if c.poolLeases == nil {
-								c.poolLeases = map[string]pool.Lease{}
-							}
-							c.poolLeases[acct.UID] = lease
+					acct, lease, waitErr = p.WaitForRoute(waitCtx, plan.UID, c.model, cfg.MaxPending, cfg.MaxPendingTotal, c.request(plan.CacheTokens >= 512), tried, allow, alternatives, c.recheck)
+					if acct != nil && p.SharedEnabled() {
+						if c.poolLeases == nil {
+							c.poolLeases = map[string]pool.Lease{}
 						}
-					} else {
-						acct, waitErr = p.WaitAndAcquireByUIDForRoute(waitCtx, plan.UID, c.model, cfg.MaxPending, cfg.MaxPendingTotal, c.request(plan.CacheTokens >= 512), tried, allow, c.recheck)
+						c.poolLeases[acct.UID] = lease
 					}
 					if waitErr != nil {
 						// A wait timeout may continue with another candidate. Retain the
 						// previous lease's cleanup evidence even if that candidate succeeds.
 						inference.FromContext(ctx).RecordAdmissionError(waitErr)
 						c.queueReason = waitErr.Error()
+					} else if acct != nil && acct.UID != plan.UID {
+						borrowed = true
+						c.queueReason = "early_cold_borrow"
+						c.reason = "availability_fallback"
+						for _, other := range plans {
+							if other.UID == acct.UID {
+								c.predicted = other.CacheTokens
+								c.queueReason = "early_warm_borrow"
+								c.reason = "warm_borrow"
+								break
+							}
+						}
 					} else {
 						c.queueReason = "slot_released"
 					}
@@ -238,13 +253,13 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 						return nil, err
 					}
 				}
-				if acct != nil {
+				if acct != nil && !borrowed {
 					c.predicted = plan.CacheTokens
 					c.reason = "prefix"
 					if acct.UID == c.lease.UID {
 						c.reason = "primary"
 					}
-				} else {
+				} else if acct == nil {
 					// Budget exhausted/queue full: reconsider warm accounts
 					// before permitting a cold availability fallback.
 					for _, other := range c.h.cacheRouter.Plans(c.lease.UID, c.trace, p.RoutingStates(c.model, allow), tried) {

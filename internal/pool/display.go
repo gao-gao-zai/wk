@@ -59,13 +59,11 @@ func (p *Pool) ReadDisplay(ctx context.Context, model string) (DisplaySnapshot, 
 		// Preserve only local credential references. Restore into a private view;
 		// the authoritative pool is never replaced by an unlocked display read.
 		view := New("")
-		if err = p.lockDisplay(readCtx); err != nil {
+		credentials, err := p.displayCredentials(readCtx)
+		if err != nil {
 			return DisplaySnapshot{}, err
 		}
-		for uid, e := range p.byUID {
-			view.byUID[uid] = &entry{a: e.a, credentialGeneration: e.credentialGeneration}
-		}
-		p.mu.local.Unlock()
+		view.byUID = credentials
 		shared.restoreAt(view, state, row.SampledAt)
 		out := view.displayLocked(model, row.Revision, row.SampledAt)
 		if err = readCtx.Err(); err != nil {

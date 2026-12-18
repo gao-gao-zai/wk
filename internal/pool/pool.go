@@ -346,10 +346,11 @@ type snapshot struct {
 
 // Pool 账号池。
 type Pool struct {
-	mu         poolMutex
-	byUID      map[string]*entry
-	stateFp    string
-	lastPickAt time.Time // monotonic tie-breaker for coarse system clocks
+	displayReads displayReads
+	mu           poolMutex
+	byUID        map[string]*entry
+	stateFp      string
+	lastPickAt   time.Time // monotonic tie-breaker for coarse system clocks
 
 	// 落盘脏标记（双模式）：
 	//   - 文件模式（persister == nil）：dirty（任意变更）触发全量重写 state.json。

@@ -287,9 +287,13 @@ func (p *Pool) RecommendRoute(model string, r RouteRequest, tried, allow map[str
 }
 
 func (p *Pool) recommendRouteLocked(model string, r RouteRequest, tried, allow map[string]bool, now time.Time) string {
+	return p.rankRouteLocked(model, r, tried, allow, now, false)
+}
+
+func (p *Pool) rankRouteLocked(model string, r RouteRequest, tried, allow map[string]bool, now time.Time, borrowing bool) string {
 	var uids []string
-	for uid := range p.byUID {
-		if p.readyRouteLocked(uid, model, tried, allow, now) {
+	for uid, e := range p.byUID {
+		if p.readyRouteLocked(uid, model, tried, allow, now) && (!borrowing || !p.SharedEnabled() || e.a.Snapshot().FilePath != "") {
 			uids = append(uids, uid)
 		}
 	}
@@ -297,7 +301,7 @@ func (p *Pool) recommendRouteLocked(model string, r RouteRequest, tried, allow m
 	best := ""
 	score := math.Inf(1)
 	for _, uid := range uids {
-		if p.reservedLocked(uid, r, now) && p.alternativeLocked(uid, model, r, tried, allow, now) {
+		if p.reservedLocked(uid, r, now) && (borrowing || p.alternativeLocked(uid, model, r, tried, allow, now)) {
 			continue
 		}
 		e := p.byUID[uid]

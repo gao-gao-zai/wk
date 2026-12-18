@@ -172,6 +172,10 @@ func (p *Pool) WaitAndAcquireByUIDForModel(ctx context.Context, uid, model strin
 }
 
 func (p *Pool) WaitAndAcquireByUIDForRoute(ctx context.Context, uid, model string, maxPending, maxTotal int, route RouteRequest, tried, allow map[string]bool, recheck ...func() (map[string]bool, error)) (*auth.Auth, error) {
+	return p.waitLocalRoute(ctx, uid, model, maxPending, maxTotal, route, tried, allow, QueueAlternatives{}, recheck...)
+}
+
+func (p *Pool) waitLocalRoute(ctx context.Context, uid, model string, maxPending, maxTotal int, route RouteRequest, tried, allow map[string]bool, alternatives QueueAlternatives, recheck ...func() (map[string]bool, error)) (*auth.Auth, error) {
 	if p.SharedEnabled() {
 		return nil, errors.New("shared admission requires an explicit request lease")
 	}
@@ -223,6 +227,12 @@ func (p *Pool) WaitAndAcquireByUIDForRoute(ctx context.Context, uid, model strin
 	// those transitions without a permanent worker goroutine per account.
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	defer func() { p.mu.Lock(); p.removeWaiterLocked(uid, w); p.mu.Unlock() }()
 	for {
 		if err := recheckRouteScope(allow, recheck); err != nil {
@@ -242,19 +252,13 @@ func (p *Pool) WaitAndAcquireByUIDForRoute(ctx context.Context, uid, model strin
 			p.mu.Unlock()
 			return nil, ErrRouteReserved
 		}
-		if p.nextWaiterLocked(uid, time.Now()) == w && (p.maxInFlight <= 0 || e.inFlight.Load() < int64(p.maxInFlight)) {
-			if turn := p.queueTurns[uid]; turn != nil {
-				turn.tenant = route.Tenant
-				turn.sessions[route.Tenant] = route.Session
-				if p.hotRouteLocked(uid, route, time.Now()) {
-					turn.hotBurst++
-				} else {
-					turn.hotBurst = 0
-				}
-			}
+		now := time.Now()
+		selected, actual := p.queuedRouteLocked(uid, model, w, tried, allow, alternatives, now)
+		if selected != "" {
+			e = p.byUID[selected]
 			p.markUsedLocked(e)
 			e.inFlight.Add(1)
-			p.startRouteLocked(uid, route, time.Now())
+			p.startRouteLocked(selected, actual, now)
 			a := e.a
 			p.removeWaiterLocked(uid, w)
 			p.mu.Unlock()
@@ -264,6 +268,7 @@ func (p *Pool) WaitAndAcquireByUIDForRoute(ctx context.Context, uid, model strin
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-alternatives.wake(now, &timer):
 		case <-w.notify:
 		case <-ticker.C:
 		}

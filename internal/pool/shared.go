@@ -670,8 +670,10 @@ func addedWaiter(before, after map[string][]sharedWaiter) bool {
 }
 
 type sharedWaitStrategy struct {
-	notices  bool
-	fallback time.Duration
+	directIfReady bool
+	alternatives  QueueAlternatives
+	notices       bool
+	fallback      time.Duration
 	// Isolated tests can fail or drop hints without failing the authority.
 	changes func(context.Context) (<-chan struct{}, error)
 }
@@ -706,6 +708,12 @@ func (p *Pool) waitAcquireShared(ctx context.Context, uid, model string, maxPend
 	}()
 	ticker := time.NewTicker(strategy.fallback)
 	defer ticker.Stop()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		var changed <-chan struct{}
 		if strategy.notices {
@@ -744,13 +752,21 @@ func (p *Pool) waitAcquireShared(ctx context.Context, uid, model string, maxPend
 			p.mu.Unlock()
 			return nil, Lease{}, ErrRouteReserved
 		}
+		if err := ctx.Err(); err != nil {
+			p.mu.Unlock()
+			return nil, Lease{}, err
+		}
 		var waiter *slotWaiter
 		if !registered {
-			if len(p.waiters[uid]) >= maxPending || p.totalWaiters >= maxTotal {
+			// A busy plan may have cleared between observation and registration.
+			// In that case we consume no queue capacity, even if unrelated queues
+			// have filled the global budget. Existing waiters always take priority.
+			direct := strategy.directIfReady && !p.inFlightFull(e)
+			if !direct && (len(p.waiters[uid]) >= maxPending || p.totalWaiters >= maxTotal) {
 				p.mu.Unlock()
 				return nil, Lease{}, ErrWaitQueueFull
 			}
-			if p.admission.FairQueue && route.Session != "" {
+			if !direct && p.admission.FairQueue && route.Session != "" {
 				pending := 0
 				for _, w := range p.waiters[uid] {
 					if w.route.Tenant == route.Tenant && w.route.Session == route.Session {
@@ -778,24 +794,17 @@ func (p *Pool) waitAcquireShared(ctx context.Context, uid, model string, maxPend
 				return nil, Lease{}, errors.New("shared queue reservation disappeared")
 			}
 		}
-		if p.nextWaiterLocked(uid, now) == waiter && (p.maxInFlight <= 0 || e.inFlight.Load() < int64(p.maxInFlight)) {
-			if turn := p.queueTurns[uid]; turn != nil {
-				turn.tenant = route.Tenant
-				turn.sessions[route.Tenant] = route.Session
-				if p.hotRouteLocked(uid, route, now) {
-					turn.hotBurst++
-				} else {
-					turn.hotBurst = 0
-				}
-			}
+		selected, actual := p.queuedRouteLocked(uid, model, waiter, tried, allow, strategy.alternatives, now)
+		if selected != "" {
+			e = p.byUID[selected]
 			p.markUsedLocked(e)
 			e.inFlight.Add(1)
-			p.startRouteLocked(uid, route, now)
+			p.startRouteLocked(selected, actual, now)
 			p.removeWaiterLocked(uid, waiter)
 			registered = false
 			s.state.NextFence++
-			lease := Lease{id, uid, s.owner, s.state.NextFence}
-			s.state.Leases[id] = sharedLease{lease, route, true}
+			lease := Lease{id, selected, s.owner, s.state.NextFence}
+			s.state.Leases[id] = sharedLease{lease, actual, true}
 			a := e.a
 			p.mu.Unlock()
 			if err := p.SharedError(); err != nil {
@@ -807,6 +816,13 @@ func (p *Pool) waitAcquireShared(ctx context.Context, uid, model string, maxPend
 			}
 			return a, lease, nil
 		}
+		// In a saturated pool there is no reason to wake every waiter at the
+		// grace boundary. A later release wakes this generation via Changes.
+		// Only arm a timer for an alternative with capacity right now.
+		var wake <-chan time.Time
+		if strategy.alternatives.hasPendingSlot(p, model, tried, allow, now) {
+			wake = strategy.alternatives.wake(now, &timer)
+		}
 		p.mu.Unlock()
 		if err := p.SharedError(); err != nil {
 			return nil, Lease{}, err
@@ -814,6 +830,7 @@ func (p *Pool) waitAcquireShared(ctx context.Context, uid, model string, maxPend
 		select {
 		case <-ctx.Done():
 			return nil, Lease{}, ctx.Err()
+		case <-wake:
 		case <-changed:
 		case <-ticker.C:
 		}
