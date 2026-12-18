@@ -81,6 +81,10 @@ type Config struct {
 	LoginBin                     string // OAuth 登录辅助程序路径
 	CheckinNow                   func()
 	CreditRefreshNow             func()
+	// RaccoonRegisterBin：小浣熊注册桥脚本路径；空 = 默认 scripts/raccoon_route_b_bridge.py。
+	RaccoonRegisterBin string
+	// RaccoonRegisterPython：跑桥脚本的 Python 解释器；空 = "python"。
+	RaccoonRegisterPython string
 	// CheckinAccount / KeepaliveAccount 按单账号执行签到/保活，供控制台手动触发。
 	CheckinAccount   func(uid string) scheduler.AccountResult
 	KeepaliveAccount func(uid string) scheduler.AccountResult

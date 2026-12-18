@@ -20,6 +20,7 @@ func (h *Handler) registerRaccoon() {
 	}
 	h.mux.HandleFunc("PUT /admin/providers/raccoon/accounts/{id}/scheduling", h.withFrontend(h.raccoonScheduling))
 	h.mux.HandleFunc("POST /admin/providers/raccoon/accounts/{id}/refresh", h.withFrontend(h.raccoonRefresh))
+	h.registerRaccoonRegister()
 }
 func (h *Handler) raccoonAvailability(ctx context.Context) map[string]any {
 	out := map[string]any{"enabled": h.cfg.RaccoonEnabled, "available": false, "servable": false}
