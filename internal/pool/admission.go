@@ -79,9 +79,8 @@ func routeLeaseKey(r RouteRequest) string {
 }
 
 func (p *Pool) RouteActivity(uid string) (active, hot int) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.routePressureLocked(uid, time.Now())
+	p.readCurrent(func() { active, hot = p.routePressureLocked(uid, time.Now()) })
+	return active, hot
 }
 
 func hotLease(l *routeLease, now time.Time) bool {

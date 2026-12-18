@@ -220,6 +220,7 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 					} else {
 						c.queueReason = "slot_released"
 					}
+					c.wait += time.Since(start)
 					cancel()
 					if err := p.SharedError(); err != nil {
 						if acct != nil {
@@ -227,7 +228,6 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 						}
 						return nil, err
 					}
-					c.wait += time.Since(start)
 					if errors.Is(waitErr, pool.ErrRouteScopeChanged) || errors.Is(waitErr, pool.ErrRouteScopeRevoked) {
 						return nil, waitErr
 					}
@@ -353,6 +353,7 @@ func (c *chatRoute) success(st *chatStat, sent time.Time, cacheKnown bool) {
 }
 
 func (c *chatRoute) log(st *chatStat) {
+	st.queueWait = c.wait
 	if c.h.cacheRouter == nil {
 		return
 	}
@@ -361,6 +362,6 @@ func (c *chatRoute) log(st *chatStat) {
 	if hash == "" {
 		hash = c.trace.Root
 	}
-	log.Printf("[cache_route] response_id=%q key_source=%s key_hash=%s primary_hash=%s account_hash=%s binding_version=%d reason=%s shadow_account_hash=%s predicted_cache=%d actual_cache=%d cache_known=%t input_tokens=%d queue_ms=%d queue_result=%q active_sessions=%d hot_sessions=%d status=%d",
-		st.id, c.source, hash, c.h.cacheRouter.Hash(c.lease.UID), c.h.cacheRouter.Hash(st.uid), c.lease.Version, c.reason, c.h.cacheRouter.Hash(c.shadowUID), c.predicted, st.cacheRead, c.cacheKnown, st.inputTokens, c.wait.Milliseconds(), c.queueReason, active, hot, st.status)
+	log.Printf("[cache_route] response_id=%q key_source=%s key_hash=%s primary_hash=%s account_hash=%s binding_version=%d reason=%s shadow_account_hash=%s predicted_cache=%d actual_cache=%d cache_known=%t input_tokens=%d queue_ms=%d queue_result=%q active_sessions=%d hot_sessions=%d status=%d%s",
+		st.id, c.source, hash, c.h.cacheRouter.Hash(c.lease.UID), c.h.cacheRouter.Hash(st.uid), c.lease.Version, c.reason, c.h.cacheRouter.Hash(c.shadowUID), c.predicted, st.cacheRead, c.cacheKnown, st.inputTokens, c.wait.Milliseconds(), c.queueReason, active, hot, st.status, st.workBuddyTiming.logFields(st.start))
 }

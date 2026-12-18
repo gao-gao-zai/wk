@@ -184,11 +184,16 @@ func (p *Pool) RecordChargeChecked(uid string, amount float64, known bool) error
 // DispatchAllowed rechecks non-borrowable constraints after a queue wait or
 // credential exchange. A reserved slot must not be counted against itself.
 func (p *Pool) DispatchAllowed(a *auth.Auth, model string) bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	e := p.byUID[a.UID]
-	now := time.Now()
-	return e != nil && e.a == a && !e.disabled && e.policyBlock(model) == "" && !e.authRecovering && !now.Before(e.authUntil) && !e.modelCooldownActive(model, now) && !(now.Before(e.until) && (e.coolKind == CoolHard || e.coolKind == CoolRateLimit))
+	if a == nil {
+		return false
+	}
+	var allowed bool
+	p.readCurrent(func() {
+		e := p.byUID[a.UID]
+		now := time.Now()
+		allowed = e != nil && e.a == a && !e.disabled && e.policyBlock(model) == "" && !e.authRecovering && !now.Before(e.authUntil) && !e.modelCooldownActive(model, now) && !(now.Before(e.until) && (e.coolKind == CoolHard || e.coolKind == CoolRateLimit))
+	})
+	return allowed && p.SharedError() == nil
 }
 
 func (p *Pool) CompleteGroups(uid string, expected []string) bool {

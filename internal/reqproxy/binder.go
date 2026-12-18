@@ -256,8 +256,12 @@ func (p *Pool) MarkTTFBSkipped(nodeID string, ttfbMs int64, probeErr string, che
 func (p *Pool) MarkProbed(nodeID string, latencyMs int64, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.markProbedLocked(nodeID, latencyMs, err, time.Now())
+}
+
+func (p *Pool) markProbedLocked(nodeID string, latencyMs int64, err error, checked time.Time) {
 	h := p.healthLocked(nodeID)
-	h.CheckedAt = time.Now()
+	h.CheckedAt = checked
 	if err != nil {
 		h.FailStreak++
 		if h.FailStreak >= 3 {
@@ -266,7 +270,7 @@ func (p *Pool) MarkProbed(nodeID string, latencyMs int64, err error) {
 			if cool <= 0 {
 				cool = 10 * time.Minute
 			}
-			h.UnhealthyUntil = time.Now().Add(cool)
+			h.UnhealthyUntil = checked.Add(cool)
 		}
 		return
 	}
@@ -320,6 +324,12 @@ type KernelOp struct {
 func (p *Pool) Assign(uid, region string) (int, *KernelOp, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.assignLocked(uid, region)
+}
+
+// assignLocked preserves the authoritative selection rules for callers that
+// already hold the Store/Pool transaction.
+func (p *Pool) assignLocked(uid, region string) (int, *KernelOp, error) {
 	if p.mu.err != nil {
 		return 0, nil, p.mu.err
 	}
@@ -386,6 +396,10 @@ func (p *Pool) Assign(uid, region string) (int, *KernelOp, error) {
 func (p *Pool) Retarget(slotID, region string) (*KernelOp, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.retargetLocked(slotID, region)
+}
+
+func (p *Pool) retargetLocked(slotID, region string) (*KernelOp, error) {
 	s := p.slots[slotID]
 	if s == nil {
 		return nil, fmt.Errorf("槽位 %s 不存在", slotID)
@@ -592,6 +606,10 @@ func (p *Pool) nodeLoadLocked(nodeID string) int64 {
 func (p *Pool) CountRequest(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.countRequestLocked(uid)
+}
+
+func (p *Pool) countRequestLocked(uid string) {
 	b, ok := p.bindngs[uid]
 	if !ok {
 		return

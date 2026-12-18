@@ -21,6 +21,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
 	passthrough := h.requestPassthrough(r)
 	st := newChatStatWithOptions(time.Now(), bodyDoc, stream, h.cfg.MetricsStore, h.cfg.RequestLogStore, h.currentCreditPolicy(), passthrough, r.URL.Path)
+	st.workBuddyTiming = &workBuddyTiming{}
 	st.bindExecution(r)
 	execution := inference.NewRequest(r.Context(), h.cfg.MaxRotate, st.execution, 0)
 	defer execution.Close()
@@ -85,7 +86,9 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 		writeChatRiskHold(w, st, riskDelay, riskCode)
 		return
 	}
+	routingStarted := time.Now()
 	route := h.beginResolvedChatRoute(r, resolved.Identity, routeModel, bodyDoc, dispatchAllow)
+	st.workBuddyTiming.addRouting(routingStarted, time.Now())
 	route.recheck = func() (map[string]bool, error) {
 		latest, ok := h.workBuddyScope(r)
 		if !ok {
@@ -158,7 +161,9 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			writeChatRiskHold(w, st, riskDelay, riskCode)
 			return
 		}
+		routingStarted = time.Now()
 		acct, routeErr := route.acquire(r.Context(), tried, dispatchAllow)
+		st.workBuddyTiming.addRouting(routingStarted, time.Now())
 		if routeErr != nil {
 			if errors.Is(routeErr, pool.ErrRouteScopeRevoked) {
 				rejectScope(w, st)
@@ -184,21 +189,18 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 		st.region = acct.Region()
 		tried[acct.UID] = true
 
-		// Selection and reservation are atomic; retries are reserved for actual
-		// upstream failures rather than races over the last account slot.
-		// A request may have waited for a lease while another request activated
-		// protection. Recheck before refresh/chat can make another upstream call.
-		if h.workBuddyRiskBlocked(w, st, acct) {
-			return
-		}
-
-		// The lease can outlive the grant or account that was visible at enqueue.
-		if !h.canDispatchWorkBuddy(r, acct, routeModel) {
-			rejectScope(w, st)
-			return
-		}
 		// token 临近过期 → 先 refresh（失败冷却换号）
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
+			// Check before refresh I/O. Without refresh the check immediately below
+			// covers the same grant. Actual sends still reauthorize after proxy setup.
+			if h.workBuddyRiskBlocked(w, st, acct) {
+				return
+			}
+
+			if !h.canDispatchWorkBuddy(r, acct, routeModel) {
+				rejectScope(w, st)
+				return
+			}
 			beforeRefresh := acct.Snapshot()
 			if err := h.cfg.Upstream.RefreshTokenContext(r.Context(), acct); err != nil {
 				// Client cancellation is not an account failure. Return before
@@ -249,6 +251,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 		// 非流式仍用整个请求的上限。二者语义不同，不能共用一个超时。
 		policy := h.cfg.Upstream.RequestPolicy(stream)
 		sent := time.Now()
+		st.workBuddyTiming.begin(sent)
 		attemptCtx := h.beginTrafficAttempt(r.Context(), st, acct.UID, acct.Nickname, sent)
 		attemptCtx = captureAttemptContext(attemptCtx, acct.UID)
 		var rc io.ReadCloser
@@ -265,6 +268,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			}); err != nil {
 				return err
 			}
+			st.workBuddyTiming.admit(time.Now())
 			admitted = true
 			st.upstreamAttempts++
 			return nil
@@ -274,6 +278,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			rc, status, respBody, upstreamHeaders, err = h.cfg.Upstream.ChatStreamPreparedWithPolicy(attemptCtx, acct, preparedBody, policy)
 			return err
 		})
+		st.workBuddyTiming.finishHTTP(time.Now(), status)
 		if terr != nil && !admitted && (attempt.Sends() == 0 || errors.Is(terr, pool.ErrRouteScopeRevoked) || errors.Is(terr, inference.ErrReplayStopped) || r.Context().Err() != nil) {
 			if st.execution.OutputStarted() {
 				st.status = http.StatusBadGateway
@@ -456,6 +461,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			streamErr := upstream.StreamWithOptionsAndID(w, stats, passthrough, upstreamHeaderID)
 			st.rawTerminal = stats.rawOutcome()
 			st.ttfb = stats.TTFB()
+			st.workBuddyTiming.firstFrame(st.start, stats.TTFB())
 			st.toks, _ = stats.Tokens()
 			st.inputTokens, st.toks, st.totalTokens, st.cacheRead, st.cacheWrite, st.toolCalls = stats.UsageStats()
 			st.trafficCacheKnown = stats.CacheUsageKnown()
@@ -488,6 +494,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 		}
 		aggregateStats := newChatStatsReaderSince(rc, st.start)
 		resp, err := upstream.AggregateWithID(aggregateStats, upstreamHeaderID)
+		st.workBuddyTiming.firstFrame(st.start, aggregateStats.TTFB())
 		if v, ok := aggregateStats.CreditUsage(); ok {
 			st.creditsConsumed, st.creditSource = v, "upstream"
 		}

@@ -28,6 +28,10 @@ type poolMutex struct {
 
 func (m *poolMutex) Lock() {
 	m.local.Lock()
+	m.beginLocked()
+}
+
+func (m *poolMutex) beginLocked() {
 	if m.pool != nil {
 		if s := m.pool.shared.Load(); s != nil {
 			s.begin(m.pool)
@@ -47,6 +51,7 @@ func (m *poolMutex) RUnlock() { m.Unlock() }
 
 type sharedFailure struct{ err error }
 type sharedPool struct {
+	reads sharedReads
 	// Set only by the isolated benchmark before either member runs.
 	observe      func(phase string, elapsed time.Duration, bytes int)
 	store        *coordination.Store

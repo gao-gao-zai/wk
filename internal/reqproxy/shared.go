@@ -31,6 +31,9 @@ type stateMutex struct {
 	cancel context.CancelFunc
 	err    error
 	fenced error
+
+	// Optional diagnostic hook, installed under local before any measured work.
+	onSharedBegin func()
 }
 
 func (s *stateMutex) Lock() {
@@ -44,6 +47,9 @@ func (s *stateMutex) Lock() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	s.cancel = cancel
+	if s.onSharedBegin != nil {
+		s.onSharedBegin()
+	}
 	s.tx, s.err = s.shared.Begin(ctx, "reqproxy/runtime")
 	if s.err == nil {
 		var next sharedSnapshot
@@ -77,6 +83,12 @@ func (s *stateMutex) Lock() {
 }
 
 func (s *stateMutex) Unlock() {
+	_ = s.unlockChecked()
+}
+
+// unlockChecked returns this transaction's result before releasing the local
+// mutex, so a caller never needs a second lock to inspect a later operation.
+func (s *stateMutex) unlockChecked() error {
 	if s.tx != nil {
 		if s.err == nil {
 			nodes := s.nodes
@@ -105,7 +117,9 @@ func (s *stateMutex) Unlock() {
 	if s.err != nil {
 		s.fenced = s.err
 	}
+	err := s.err
 	s.local.Unlock()
+	return err
 }
 
 func (s *Store) enableShared(shared *coordination.Store, owner bool) error {
@@ -167,35 +181,6 @@ func proxyHost(dial TempPortDialer) string {
 	return "127.0.0.1"
 }
 
-// ensureLocalSlot installs the authoritative binding in this process's kernel.
-// Actual listening ports are local and never written back to shared slots.
-func (m *Manager) ensureLocalSlot(uid string) (int, error) {
-	m.pool.mu.Lock()
-	b, ok := m.pool.bindngs[uid]
-	var slot Slot
-	var node NodeSpec
-	if ok {
-		s := m.pool.slots[b.SlotID]
-		if s != nil {
-			slot = *s
-			if n := m.pool.nodes[s.NodeID]; n != nil {
-				node = n.NodeSpec
-			}
-		}
-	}
-	m.pool.mu.Unlock()
-	if err := m.SharedError(); err != nil {
-		return 0, err
-	}
-	if slot.ID == "" || node.ID == "" {
-		return 0, ErrNoNode
-	}
-	if m.kernel == nil {
-		return slot.Port, nil
-	}
-	return m.ensureLocalSlotSpec(slot, node)
-}
-
 func (m *Manager) freeLocalPort() (int, error) {
 	listener, err := net.Listen("tcp", net.JoinHostPort(m.ProxyHost(), "0"))
 	if err != nil {
@@ -213,6 +198,10 @@ func (m *Manager) ensureLocalSlotSpec(slot Slot, node NodeSpec) (int, error) {
 	raw, _ := json.Marshal(node)
 	m.kernMu.Lock()
 	defer m.kernMu.Unlock()
+	return m.installLocalSlotLocked(slot, node, string(raw))
+}
+
+func (m *Manager) installLocalSlotLocked(slot Slot, node NodeSpec, target string) (int, error) {
 	port := m.localPorts[slot.ID]
 	if !m.kernel.HasSlot(slot.ID) {
 		var err error
@@ -224,11 +213,11 @@ func (m *Manager) ensureLocalSlotSpec(slot Slot, node NodeSpec) (int, error) {
 			return 0, fmt.Errorf("local proxy slot: %w", err)
 		}
 		m.localPorts[slot.ID] = port
-	} else if m.localTargets[slot.ID] != string(raw) {
+	} else if m.localTargets[slot.ID] != target {
 		if err := m.kernel.RetargetSlot(slot.ID, node); err != nil {
 			return 0, err
 		}
 	}
-	m.localTargets[slot.ID] = string(raw)
+	m.localTargets[slot.ID] = target
 	return port, nil
 }

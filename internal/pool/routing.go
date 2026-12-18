@@ -60,10 +60,12 @@ type RoutingState struct {
 
 func (p *Pool) HealthyUIDs() []string { return p.HealthyUIDsForModel("") }
 func (p *Pool) HealthyForModel(uid, model string) bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	e := p.byUID[uid]
-	return e != nil && e.healthyForModel(normalizeModel(model), time.Now())
+	var healthy bool
+	p.readCurrent(func() {
+		e := p.byUID[uid]
+		healthy = e != nil && e.healthyForModel(normalizeModel(model), time.Now())
+	})
+	return healthy && p.SharedError() == nil
 }
 func (p *Pool) HealthyUIDsForModel(model string) []string {
 	p.mu.RLock()
@@ -80,8 +82,12 @@ func (p *Pool) HealthyUIDsForModel(model string) []string {
 }
 
 func (p *Pool) RoutingStates(model string, allow map[string]bool) []RoutingState {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
+	var out []RoutingState
+	p.readCurrent(func() { out = p.routingStatesLocked(model, allow) })
+	return out
+}
+
+func (p *Pool) routingStatesLocked(model string, allow map[string]bool) []RoutingState {
 	now := time.Now()
 	out := make([]RoutingState, 0, len(p.byUID))
 	for uid, e := range p.byUID {

@@ -15,28 +15,31 @@ func (m *Manager) fixupUnhealthySlots() int {
 	if m.kernel == nil {
 		return 0
 	}
-	slots, _ := m.pool.Views()
+	// Classify all healthy slots in one read. Only actual moves need a
+	// separate transaction, with a fresh check immediately before mutation.
+	var bad []Slot
+	m.store.View(func(st *State) {
+		for _, slot := range st.Slots {
+			if slot.NodeID != "" && needsHealthFix(st, slot.NodeID) {
+				bad = append(bad, slot)
+			}
+		}
+	})
+	if m.SharedError() != nil {
+		return 0
+	}
 	fixed := 0
-	for _, s := range slots {
-		if s.NodeID == "" {
-			continue
+	for _, s := range bad {
+		p := m.pool
+		p.mu.Lock()
+		var op *KernelOp
+		if slot := p.slots[s.ID]; p.mu.err == nil && slot != nil && slot.NodeID == s.NodeID && needsHealthFix(p.store.st, slot.NodeID) {
+			op, _ = p.retargetLocked(slot.ID, slot.Region)
 		}
-		if !m.nodeIsBad(s.NodeID) {
-			continue
+		if p.mu.unlockChecked() != nil {
+			break
 		}
-		// Retarget 前先确认有替代节点（Retarget 失败会报错，避免槽位悬空）
-		cands := m.pool.Candidates(s.Region)
-		if len(cands) == 0 {
-			continue
-		}
-		op, err := m.pool.Retarget(s.ID, s.Region)
-		if err != nil || op == nil {
-			continue
-		}
-		m.kernMu.Lock()
-		kerr := m.kernel.RetargetSlot(op.SlotID, op.NodeSpec)
-		m.kernMu.Unlock()
-		if kerr != nil {
+		if op == nil || m.applyKernelOp(*op) != nil {
 			continue
 		}
 		fixed++
@@ -45,22 +48,7 @@ func (m *Manager) fixupUnhealthySlots() int {
 	return fixed
 }
 
-// nodeIsBad 节点确认不可用：已标不健康，或测过速且超延迟上限。
-// 未测速节点不算坏（还没证据）。
-func (m *Manager) nodeIsBad(nodeID string) bool {
-	bad := false
-	m.store.View(func(st *State) {
-		h, ok := st.Health[nodeID]
-		if !ok || h == nil {
-			return
-		}
-		if h.Unhealthy {
-			bad = true
-			return
-		}
-		if st.Rules.MaxLatencyMs > 0 && latencyOverLimit(h, st.Rules) {
-			bad = true
-		}
-	})
-	return bad
+func needsHealthFix(st *State, nodeID string) bool {
+	h := st.Health[nodeID]
+	return h != nil && (h.Unhealthy || st.Rules.MaxLatencyMs > 0 && latencyOverLimit(h, st.Rules))
 }

@@ -84,6 +84,19 @@ func (g *restrictionGate) noteAt(region, uid string, hold time.Duration, healthy
 	return true
 }
 
+// Skip a serialized full-pool read when no region is paused. The chosen
+// account still goes through the risk gate before refresh and dispatch.
+func (g *restrictionGate) active(now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, st := range g.m {
+		if now.Before(st.until) {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *restrictionGate) remaining(region string) time.Duration {
 	return g.remainingAt(region, time.Now())
 }
@@ -188,7 +201,7 @@ func (h *Handler) workBuddyDispatchAllow(allow map[string]bool) (map[string]bool
 	if remaining := h.waf.remaining(); remaining > 0 {
 		return allow, remaining, "upstream_waf_hold"
 	}
-	if h.cfg.RestrictionHold <= 0 || h.cfg.Pool == nil {
+	if h.cfg.RestrictionHold <= 0 || h.cfg.Pool == nil || !h.restrictions.active(time.Now()) {
 		return allow, 0, ""
 	}
 	var blocked time.Duration

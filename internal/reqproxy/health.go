@@ -2,10 +2,12 @@
 //
 // 测速目标按账号 region：cn → copilot.tencent.com，global → workbuddy.ai。
 // 测速路径：为节点开临时内核出站 → 经本地端口发 HEAD 请求 → 记录首字节延迟 → 拆除。
-// 已指向该节点的槽位直接复用其端口（不额外开销）。
+// Manager 使用独立临时通道，避免共享槽位的逻辑端口被误作本地监听端口。
 package reqproxy
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -19,6 +21,8 @@ func mustParseURL(raw string) *url.URL {
 	u, _ := url.Parse(raw)
 	return u
 }
+
+var errProbeUnavailable = errors.New("无测速通道")
 
 // HealthConfig 测速参数。
 type HealthConfig struct {
@@ -103,7 +107,7 @@ func (h *Health) Start() {
 		t := time.NewTicker(h.cfg.Interval)
 		defer t.Stop()
 		if !h.shouldSkip() {
-			h.RunOnce() // 启动立即测一轮（首轮隔离需要数据；让位时跳过）
+			h.runAutomatic() // 启动立即测一轮（首轮隔离需要数据；让位时跳过）
 		}
 		for {
 			select {
@@ -111,7 +115,7 @@ func (h *Health) Start() {
 				if h.shouldSkip() {
 					continue // 自动首字测速在管健康：HEAD 让位
 				}
-				h.RunOnce()
+				h.runAutomatic()
 			case <-h.stop:
 				return
 			}
@@ -139,6 +143,27 @@ func (h *Health) Stop() {
 // 节点开同名 probe 槽位（tag 冲突 → 内核报错 → 探测全挂），且先结束的
 // 轮次会把任务标完成，动画停了而后一轮还在跑。
 func (h *Health) RunOnce() (ok, fail int) {
+	return h.runOnce(context.Background())
+}
+
+// Only scheduled rounds are canceled by Stop. Manual rounds retain their full
+// completion semantics, including serialization and the after callback.
+func (h *Health) runAutomatic() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-h.stop:
+			cancel()
+		case <-done:
+		}
+	}()
+	h.runOnce(ctx)
+}
+
+func (h *Health) runOnce(ctx context.Context) (ok, fail int) {
 	done, admitted := lifecycle.Default.Enter()
 	if !admitted {
 		return 0, 0
@@ -146,33 +171,89 @@ func (h *Health) RunOnce() (ok, fail int) {
 	defer done()
 	h.roundMu.Lock()
 	defer h.roundMu.Unlock()
-	nodes := h.pool.NodesSnapshot()
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	for _, n := range nodes {
-		wg.Add(1)
-		go func(n Node) {
-			defer wg.Done()
-			latency, err := h.probe(n)
-			h.pool.MarkProbed(n.ID, latency, err)
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
+	if ctx.Err() != nil {
+		return 0, 0
+	}
+	targets, err := h.pool.healthTargets()
+	if err != nil {
+		return 0, 0
+	}
+	for offset := 0; offset < len(targets) && ctx.Err() == nil; offset += healthBatchSize {
+		end := offset + healthBatchSize
+		if end > len(targets) {
+			end = len(targets)
+		}
+		batch := targets[offset:end]
+		results := make([]healthProbeResult, len(batch))
+		var wg sync.WaitGroup
+		jobs := make(chan int)
+		for worker := 0; worker < healthConcurrency; worker++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					if ctx.Err() != nil {
+						continue
+					}
+					target := batch[i]
+					started := time.Now()
+					latency, probeErr := h.probeTarget(ctx, target)
+					// Cancellation and local capacity failures say nothing about the exit.
+					if ctx.Err() != nil || errors.Is(probeErr, errProbeUnavailable) {
+						continue
+					}
+					results[i] = healthProbeResult{target: target, started: started, checked: time.Now(), latency: latency, err: probeErr, completed: true}
+				}
+			}()
+		}
+		for i := range batch {
+			select {
+			case jobs <- i:
+			case <-ctx.Done():
+			}
+		}
+		close(jobs)
+		wg.Wait()
+		if err := h.pool.markHealthBatch(results); err != nil {
+			return ok, fail // Never prewarm from a failed authority write.
+		}
+		for _, result := range results {
+			if !result.completed {
+				continue
+			}
+			if result.err != nil {
 				fail++
 			} else {
 				ok++
 			}
-		}(n)
+		}
 	}
-	wg.Wait()
-	if h.after != nil {
-		h.after() // 预热：测速数据就绪后给未绑定账号建槽
+	if ctx.Err() == nil && h.after != nil {
+		h.after()
 	}
 	return
 }
 
 // probe 测单节点：经节点本地端口对 region 目标发 HEAD，量首字节延迟。
 func (h *Health) probe(n Node) (int64, error) {
+	target := healthProbeTarget{node: n}
+	if h.dial == nil {
+		targets, err := h.pool.healthTargets()
+		if err != nil {
+			return -1, err
+		}
+		for _, current := range targets {
+			if current.node.ID == n.ID {
+				target = current
+				break
+			}
+		}
+	}
+	return h.probeTarget(context.Background(), target)
+}
+
+func (h *Health) probeTarget(ctx context.Context, t healthProbeTarget) (int64, error) {
+	n := t.node
 	// 节点的地区（HK/JP/...）不决定测速目标——目标按账号 region（cn/global）分；
 	// 节点没有账号维度，统一按 cn 目标测（两个目标都是上游真实地址，可达性高度相关）。
 	region := "cn"
@@ -183,16 +264,16 @@ func (h *Health) probe(n Node) (int64, error) {
 			break
 		}
 	}
-	port, release, err := h.tempPort(n, region)
+	port, release, err := h.targetPort(t, region)
 	if err != nil {
-		return -1, fmt.Errorf("节点 %s 无测速通道: %w", n.Name, err)
+		return -1, fmt.Errorf("节点 %s %w: %w", n.Name, errProbeUnavailable, err)
 	}
 	if release != nil {
 		defer release()
 	}
 
 	proxyURL := fmt.Sprintf("http://%s:%d", proxyHost(h.dial), port)
-	req, err := http.NewRequest(http.MethodHead, target, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, target, nil)
 	if err != nil {
 		return -1, err
 	}
@@ -215,17 +296,19 @@ func (h *Health) probe(n Node) (int64, error) {
 	return time.Since(start).Milliseconds(), nil
 }
 
-// tempPort 取测速端口：优先已有槽位（复用），否则经 TempPortDialer 临时开。
-func (h *Health) tempPort(n Node, region string) (int, func(), error) {
-	// 已有槽位指向该节点 → 直接用
-	slots, _ := h.pool.Views()
-	for _, s := range slots {
-		if s.NodeID == n.ID && s.Port > 0 {
-			return s.Port, nil, nil
-		}
+// targetPort never interprets an authoritative shared Slot.Port as a local
+// listener. Manager owns the process-local kernel mapping and leases probes.
+func (h *Health) targetPort(t healthProbeTarget, region string) (int, func(), error) {
+	if dial, ok := h.dial.(interface {
+		healthTempPort(NodeSpec, string) (int, func(), error)
+	}); ok {
+		return dial.healthTempPort(t.node.NodeSpec, region)
 	}
-	if h.dial == nil {
-		return 0, nil, fmt.Errorf("无临时通道")
+	if h.dial != nil {
+		return h.dial.TempPort(t.node.NodeSpec, region)
 	}
-	return h.dial.TempPort(n.NodeSpec, region)
+	if t.port > 0 {
+		return t.port, nil, nil
+	}
+	return 0, nil, fmt.Errorf("无临时通道")
 }

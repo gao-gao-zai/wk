@@ -415,48 +415,34 @@ func (m *Manager) clearScanWarn() {
 // DialProxy upstream 钩子：返回该账号应走的本地代理端口。
 // (nil, nil) = 直连（模块关闭/空池降级）；err = 无可用节点（D4）。
 func (m *Manager) DialProxy(uid, region string) (*url.URL, error) {
-	enabled := false
-	m.store.View(func(st *State) { enabled = st.Enabled })
-	if err := m.SharedError(); err != nil {
-		return nil, err
-	}
-	if !enabled {
-		return nil, nil
-	}
-
-	port, op, err := m.pool.Assign(uid, region)
+	route, err := m.selectRequestProxy(uid, region)
 	if err != nil {
 		return nil, err
 	}
-	if err = m.SharedError(); err != nil {
-		return nil, err
+	if route.port == 0 {
+		return nil, nil // 模块关闭或空池降级直连
 	}
-	if port == 0 {
-		return nil, nil // 空池降级直连
-	}
+	port := route.port
 	if m.store.mu.shared != nil {
-		port, err = m.ensureLocalSlot(uid)
-		if err != nil {
-			return nil, err
+		if m.kernel != nil {
+			port, err = m.installRequestRoute(uid, route)
+			if err != nil {
+				return nil, err
+			}
 		}
-		m.pool.CountRequest(uid)
-		if err = m.SharedError(); err != nil {
-			return nil, err
-		}
-		return mustParseURL(fmt.Sprintf("http://%s:%d", m.ProxyHost(), port)), nil
-	}
-	// 新建槽位 → 内核开槽（锁外）
-	if op != nil && m.kernel != nil {
-		if err := m.applyKernelOp(*op); err != nil {
-			// 绑定已经落盘，但端口没监听。不回滚的话，这个账号以后每次
-			// 请求都命中这条绑定，打到一个没有 inbound 的端口，永远 connection refused。
-			m.rollbackKernelSlot(uid, op.SlotID)
+	} else if route.op != nil && m.kernel != nil {
+		// Kernel installation stays outside the authoritative transaction.
+		if err := m.applyKernelOp(*route.op); err != nil {
+			m.rollbackKernelSlot(uid, route.op.SlotID)
 			return nil, fmt.Errorf("内核开槽失败: %w", err)
 		}
-		m.emit("info", fmt.Sprintf("账号 %s 新建槽位 %s (port %d) 指向节点 %s", uid, op.SlotID, op.Port, op.NodeSpec.Name))
+		m.emit("info", fmt.Sprintf("账号 %s 新建槽位 %s (port %d) 指向节点 %s", uid, route.op.SlotID, route.op.Port, route.op.NodeSpec.Name))
 	}
-	// 负载计数：真实请求数是均衡的依据（账号数会骗人）
-	m.pool.CountRequest(uid)
+	// These counters are process-local telemetry, never shared authority. Count
+	// only after successful kernel installation and reject any intervening fence.
+	if err := m.countSelectedRequest(uid, route); err != nil {
+		return nil, err
+	}
 	return mustParseURL(fmt.Sprintf("http://%s:%d", m.ProxyHost(), port)), nil
 }
 
@@ -718,7 +704,12 @@ func (m *Manager) TempPort(node NodeSpec, region string) (int, func(), error) {
 			return s.Port, nil, nil
 		}
 	}
-	// 临时通道：开一个专用槽位（用完删）
+	return m.openProbeSlot(node)
+}
+
+// openProbeSlot leases an independent, process-local listener. It is safe to
+// use while the application retargets a bound slot on another goroutine.
+func (m *Manager) openProbeSlot(node NodeSpec) (int, func(), error) {
 	// Each lease owns its slot; another probe of this node cannot remove it.
 	tag := newID("probe")
 	if m.store.mu.shared != nil {

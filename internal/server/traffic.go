@@ -134,6 +134,7 @@ func (h *Handler) beginTrafficAttempt(ctx context.Context, st *chatStat, uid, na
 			}
 		}
 		st.trafficProxyStart = time.Now()
+		st.workBuddyTiming.selectedProxy(st.trafficProxyStart)
 		captureProxy(ctx, uid, id, groupID)
 		st.trafficProxy = h.cfg.Traffic.Begin(traffic.Entity{Dimension: "proxy", ID: id, Name: maskPhonesIn(name)},
 			traffic.Entity{Dimension: "proxy_group", ID: groupID, Name: maskPhonesIn(groupName)})

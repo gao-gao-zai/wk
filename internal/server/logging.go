@@ -180,6 +180,7 @@ type CompletionStore interface {
 
 // chatStat 单个 chat 请求的日志统计；handler 挂 defer，请求出口后落一行。
 type chatStat struct {
+	workBuddyTiming       *workBuddyTiming
 	execution             *inference.Observation
 	converted             bool
 	rawTerminal           inference.Outcome
