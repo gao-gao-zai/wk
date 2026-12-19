@@ -174,7 +174,7 @@ func TestColdAdmission(t *testing.T) {
 						t.Fatalf("cold admission failed: uid=%q err=%v", got.uid, got.err)
 					}
 					if got.route.lease.UID != got.uid || seen[got.uid] {
-						t.Fatalf("cold sessions collided or borrowed: uid=%q primary=%q duplicate=%t", got.uid, got.route.lease.UID, seen[got.uid])
+						t.Fatalf("cold sessions collided or used an alternate: uid=%q primary=%q duplicate=%t", got.uid, got.route.lease.UID, seen[got.uid])
 					}
 					bound, ok := got.route.h.cfg.Session.LookupLease(got.route.key)
 					if !ok || bound != got.route.lease {

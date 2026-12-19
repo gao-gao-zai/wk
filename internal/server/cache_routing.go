@@ -17,7 +17,7 @@ import (
 )
 
 // This is a cache-token threshold, independent of timeout and prefill speed.
-const noBorrowAbove = 24_400
+const noSwitchAbove = 24_400
 
 type chatRoute struct {
 	h                  *Handler
@@ -31,6 +31,7 @@ type chatRoute struct {
 	predicted          int
 	reason, shadowUID  string
 	queueReason        string
+	switchResult       string
 	cacheKnown         bool
 	tenant             string
 	authorityErr       error
@@ -103,7 +104,7 @@ func (h *Handler) beginResolvedChatRoute(r *http.Request, identity session.Ident
 		c.trace = h.cacheRouter.Build(routeNamespace(r), model, doc)
 		if c.admissionEnabled() {
 			plans, best := h.cacheRouter.PlansWithBest("", c.trace, states, nil)
-			if best.CacheTokens > noBorrowAbove {
+			if best.CacheTokens > noSwitchAbove {
 				preferred, c.pinnedUID = best.UID, best.UID
 			} else if len(plans) > 0 {
 				preferred = plans[0].UID
@@ -175,7 +176,7 @@ func (c *chatRoute) acquireFirst(ctx context.Context, allow map[string]bool) (*a
 	var preferred string
 	a, lease, binding, err := p.AcquireNewRoute(ctx, c.model, c.request(false), allow, c.h.cfg.Session, c.legacyKey, func(states []pool.RoutingState) bool {
 		plans, best := c.h.cacheRouter.PlansWithBest("", c.trace, states, nil)
-		if best.CacheTokens > noBorrowAbove {
+		if best.CacheTokens > noSwitchAbove {
 			preferred, c.pinnedUID = best.UID, best.UID
 		} else if len(plans) > 0 {
 			preferred = plans[0].UID
@@ -200,7 +201,7 @@ func (c *chatRoute) acquireFirst(ctx context.Context, allow map[string]bool) (*a
 		return nil, err
 	}
 	// Another request may have created this binding or filled the pool.
-	// Keep normal sticky routing, per-account queues and borrowing budgets.
+	// Keep normal sticky routing, per-account queues and switch budgets.
 	states := p.RoutingStates(c.model, allow)
 	if err := p.SharedError(); err != nil {
 		return nil, err
@@ -239,7 +240,7 @@ func (c *chatRoute) routePlans(states []pool.RoutingState, tried map[string]bool
 	r := c.h.cacheRouter
 	if c.pinnedUID == "" {
 		plans, best := r.PlansWithBest(c.lease.UID, c.trace, states, tried)
-		if !c.admissionEnabled() || best.CacheTokens <= noBorrowAbove {
+		if !c.admissionEnabled() || best.CacheTokens <= noSwitchAbove {
 			return plans
 		}
 		c.pinnedUID = c.lease.UID
@@ -306,7 +307,7 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 				if !p.SharedEnabled() || remaining <= 0 || plan.QueueSeconds <= 0 {
 					acct = c.pickUID(plan.UID, plan.CacheTokens >= 512, tried, allow)
 				}
-				borrowed := false
+				usedAlternate := false
 				if c.authorityErr != nil {
 					return nil, c.authorityErr
 				}
@@ -332,14 +333,14 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 						inference.FromContext(ctx).RecordAdmissionError(waitErr)
 						c.queueReason = waitErr.Error()
 					} else if acct != nil && acct.UID != plan.UID {
-						borrowed = true
-						c.queueReason = "early_cold_borrow"
+						usedAlternate = true
+						c.queueReason = "early_cold_switch"
 						c.reason = "availability_fallback"
 						for _, other := range plans {
 							if other.UID == acct.UID {
 								c.predicted = other.CacheTokens
-								c.queueReason = "early_warm_borrow"
-								c.reason = "warm_borrow"
+								c.queueReason = "early_warm_switch"
+								c.reason = "warm_switch"
 								break
 							}
 						}
@@ -364,7 +365,7 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 						return nil, err
 					}
 				}
-				if acct != nil && !borrowed {
+				if acct != nil && !usedAlternate {
 					c.predicted = plan.CacheTokens
 					c.reason = "prefix"
 					if acct.UID == c.lease.UID {
@@ -380,7 +381,7 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 					for _, other := range c.h.cacheRouter.Plans(c.lease.UID, c.trace, p.RoutingStates(c.model, allow), tried) {
 						if acct = c.pickUID(other.UID, other.CacheTokens >= 512, tried, allow); acct != nil {
 							c.predicted = other.CacheTokens
-							c.reason = "warm_borrow"
+							c.reason = "warm_switch"
 							break
 						}
 					}
@@ -440,7 +441,7 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 				c.reason = "primary_unavailable"
 			}
 		} else if c.reason == "prefix" {
-			c.reason = "warm_borrow"
+			c.reason = "warm_switch"
 		}
 	}
 	if err := p.SharedError(); err != nil {
@@ -467,8 +468,26 @@ func (c *chatRoute) success(st *chatStat, sent time.Time, cacheKnown bool) {
 	if c.h.cfg.Session != nil && c.key != "" {
 		if c.lease.UID == "" {
 			c.lease, _ = c.h.cfg.Session.BindIfAbsent(c.key, st.uid)
-		} else {
+		} else if st.uid == c.lease.UID {
 			c.h.cfg.Session.TouchIfCurrent(c.key, c.lease)
+		} else if st.mode == "stream" && st.rawTerminal != inference.Confirmed {
+			// Raw forwarding can return nil on an error frame or a truncated
+			// stream. A locally synthesized [DONE] cannot confirm completion.
+			c.switchResult = "unconfirmed"
+		} else if st.uid != "" {
+			// Keep the dispatch lease for logging. Only the first successful
+			// switch from this generation may publish a new primary.
+			_, changed, err := c.h.cfg.Session.ReplaceIfCurrentChecked(c.key, c.lease, st.uid)
+			switch {
+			case err != nil:
+				// The response has already been sent. Never retry the model call.
+				c.switchResult = "error"
+				log.Printf("[cache_route] primary switch failed: %T", err)
+			case changed:
+				c.switchResult = "switched"
+			default:
+				c.switchResult = "stale"
+			}
 		}
 	}
 	if c.h.cacheRouter != nil {
@@ -492,6 +511,6 @@ func (c *chatRoute) log(st *chatStat) {
 	if hash == "" {
 		hash = c.trace.Root
 	}
-	log.Printf("[cache_route] response_id=%q key_source=%s key_hash=%s primary_hash=%s account_hash=%s binding_version=%d reason=%s shadow_account_hash=%s predicted_cache=%d actual_cache=%d cache_known=%t input_tokens=%d queue_ms=%d queue_result=%q active_sessions=%d hot_sessions=%d status=%d%s",
-		st.id, c.source, hash, c.h.cacheRouter.Hash(c.lease.UID), c.h.cacheRouter.Hash(st.uid), c.lease.Version, c.reason, c.h.cacheRouter.Hash(c.shadowUID), c.predicted, st.cacheRead, c.cacheKnown, st.inputTokens, c.wait.Milliseconds(), c.queueReason, active, hot, st.status, st.workBuddyTiming.logFields(st.start))
+	log.Printf("[cache_route] response_id=%q key_source=%s key_hash=%s primary_hash=%s account_hash=%s binding_version=%d reason=%s shadow_account_hash=%s predicted_cache=%d actual_cache=%d cache_known=%t input_tokens=%d queue_ms=%d queue_result=%q active_sessions=%d hot_sessions=%d status=%d%s switch_result=%q",
+		st.id, c.source, hash, c.h.cacheRouter.Hash(c.lease.UID), c.h.cacheRouter.Hash(st.uid), c.lease.Version, c.reason, c.h.cacheRouter.Hash(c.shadowUID), c.predicted, st.cacheRead, c.cacheKnown, st.inputTokens, c.wait.Milliseconds(), c.queueReason, active, hot, st.status, st.workBuddyTiming.logFields(st.start), c.switchResult)
 }

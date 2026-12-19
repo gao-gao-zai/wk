@@ -406,7 +406,7 @@ func TestResponseUsageBackfillsEmptyDetailsWithoutChangingExplicitZero(t *testin
 	}
 }
 
-func TestCacheRouteWarmBorrowAndShadow(t *testing.T) {
+func TestCacheRouteWarmSwitchAndShadow(t *testing.T) {
 	for _, shadow := range []bool{false, true} {
 		t.Run(fmt.Sprint(shadow), func(t *testing.T) {
 			p := routingPool()
@@ -440,7 +440,12 @@ func TestCacheRouteWarmBorrowAndShadow(t *testing.T) {
 			}
 			p.Release(acct.UID)
 			if route.lease.UID != "A" || route.wait > 0 {
-				t.Fatal("borrowing changed primary or waited unnecessarily")
+				t.Fatal("dispatch changed primary before success or waited unnecessarily")
+			}
+			sent := time.Now()
+			route.success(&chatStat{uid: acct.UID, start: sent}, sent, false)
+			if l, ok := sess.LookupLease(key); !ok || l.UID != want {
+				t.Fatalf("expected actual account %q after success, got %+v", want, l)
 			}
 			if shadow && route.shadowUID != "B" {
 				t.Fatal("shadow suggestion missing")

@@ -549,9 +549,8 @@ func TestChatStickySuccessKeepsBinding(t *testing.T) {
 	}
 }
 
-// Temporary saturation permits an availability fallback without reassigning
-// the session's healthy primary.
-func TestChatStickyFullBorrowsWithoutRebinding(t *testing.T) {
+// A successful fallback becomes the primary even when the original account is healthy.
+func TestChatStickyFullSwitchesAfterSuccess(t *testing.T) {
 	st := newBindStore()
 	sess := session.New(session.Config{
 		TTL:       time.Minute,
@@ -583,9 +582,8 @@ func TestChatStickyFullBorrowsWithoutRebinding(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}
-	// 满载粘性号被解绑，绑定收敛到最终成功号 good。
-	if uid, ok := st.onlyUID(); !ok || uid != "bad" {
-		t.Fatalf("temporary borrowing must keep primary bad, got %s ok=%v (binds=%v)", uid, ok, st.bindsSnapshot())
+	if uid, ok := st.onlyUID(); !ok || uid != "good" {
+		t.Fatalf("successful fallback should bind good, got %s ok=%v (binds=%v)", uid, ok, st.bindsSnapshot())
 	}
 	p.Release("bad")
 }

@@ -43,7 +43,7 @@ func TestCachePinBoundaryAndFallback(t *testing.T) {
 		a, b int
 		want string
 	}{
-		{"exact boundary retains warm borrowing", 24400, 24400, "B"},
+		{"exact boundary allows a warm switch", 24400, 24400, "B"},
 		{"busy primary outside shortlist", 24401, 24000, ""},
 		{"no cold fallback", 32000, 0, ""},
 		{"no warm fallback", 32000, 32000, ""},
@@ -65,6 +65,13 @@ func TestCachePinBoundaryAndFallback(t *testing.T) {
 			}
 			if got != tc.want || c.lease.UID != "A" {
 				t.Fatalf("got %q, binding %q, want %q", got, c.lease.UID, tc.want)
+			}
+			if got != "" {
+				sent := time.Now()
+				c.success(&chatStat{uid: got, start: sent}, sent, false)
+				if l, ok := c.h.cfg.Session.LookupLease(c.key); !ok || l.UID != got {
+					t.Fatalf("successful switch at boundary did not persist: %+v", l)
+				}
 			}
 			if got == "" && (c.queueReason != context.DeadlineExceeded.Error() || c.wait < 200*time.Millisecond) {
 				t.Fatalf("did not wait for A: %q %v", c.queueReason, c.wait)
@@ -169,7 +176,7 @@ func TestCachePinShared(t *testing.T) {
 		t.Fatal("could not occupy A", err)
 	}
 	if acct, err := c.acquire(t.Context(), nil, nil); err != nil || acct != nil || c.queueReason != context.DeadlineExceeded.Error() {
-		t.Fatal("shared timeout borrowed an account", err, c.queueReason)
+		t.Fatal("shared timeout switched accounts", err, c.queueReason)
 	}
 	if err := p.ReleaseLease(hold); err != nil {
 		t.Fatal(err)
@@ -299,7 +306,7 @@ func TestCachePinSoftReservationUsesExecutableAlternatives(t *testing.T) {
 			} else if tc.removePin || tc.tried {
 				if acct != nil {
 					_ = c.release(acct.UID)
-					t.Fatal("used an excluded account or borrowed from pin")
+					t.Fatal("used an excluded account or switched away from pin")
 				}
 			} else {
 				if acct == nil || acct.UID != "A" {

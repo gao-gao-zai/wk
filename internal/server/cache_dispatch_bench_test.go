@@ -27,7 +27,7 @@ import (
 // or selection. They remain frozen during each burst (no success/Observe calls).
 func BenchmarkCacheDispatchPressure(b *testing.B) {
 	for _, width := range []int{1, 16} {
-		for _, scenario := range []string{"cold_idle_borrow", "low_cache_idle_borrow", "warm_primary_releases", "cold_full_other_releases"} {
+		for _, scenario := range []string{"cold_idle_alternate", "low_cache_idle_alternate", "warm_primary_releases", "cold_full_other_releases"} {
 			b.Run(fmt.Sprintf("%s/workers=%d", scenario, width), func(b *testing.B) {
 				benchmarkCacheDispatchBurst(b, width, scenario)
 			})
@@ -69,7 +69,7 @@ func benchmarkCacheDispatchBurst(b *testing.B, width int, scenario string) {
 			map[string]any{"role": "user", "content": "continue"},
 		}}
 		req := httptest.NewRequest("POST", "/v1/chat/completions", nil)
-		if scenario == "low_cache_idle_borrow" {
+		if scenario == "low_cache_idle_alternate" {
 			h.cacheRouter.Observe("A", h.cacheRouter.Build(routeNamespace(req), model, prefix), 256, 0, 0, true, time.Millisecond, budget)
 		}
 		if scenario == "warm_primary_releases" {
@@ -77,13 +77,13 @@ func benchmarkCacheDispatchBurst(b *testing.B, width int, scenario string) {
 		}
 		// Verify seeded cache coverage without constraining which account the
 		// implementation must choose in the cold/low-cache comparison.
-		if scenario == "low_cache_idle_borrow" || scenario == "warm_primary_releases" {
+		if scenario == "low_cache_idle_alternate" || scenario == "warm_primary_releases" {
 			trace := h.cacheRouter.Build(routeNamespace(req), model, doc)
 			plans := h.cacheRouter.Plans("A", trace, p.RoutingStates(model, nil), nil)
 			if len(plans) == 0 || plans[0].UID != "A" {
 				b.Fatal("fixture primary cache record missing")
 			}
-			if scenario == "low_cache_idle_borrow" && (plans[0].CacheTokens <= 0 || plans[0].CacheTokens >= 512) {
+			if scenario == "low_cache_idle_alternate" && (plans[0].CacheTokens <= 0 || plans[0].CacheTokens >= 512) {
 				b.Fatalf("fixture is not low cache: %d", plans[0].CacheTokens)
 			}
 			if scenario == "warm_primary_releases" && plans[0].CacheTokens < 9000 {
@@ -91,7 +91,7 @@ func benchmarkCacheDispatchBurst(b *testing.B, width int, scenario string) {
 			}
 		}
 		// Hold every primary slot before resolving any request, and never
-		// release A in the borrow/full-other scenarios. This avoids accidentally
+		// release A in the alternate/full-other scenarios. This avoids accidentally
 		// benchmarking only a briefly busy primary that becomes free mid-run.
 		heldA, heldB := width, 0
 		for n := 0; n < width; n++ {
@@ -192,7 +192,7 @@ func benchmarkCacheDispatchBurst(b *testing.B, width int, scenario string) {
 			p.Release("B")
 		}
 	}
-	var successful, failed, primary, borrowed, queued, changed, predicted int
+	var successful, failed, primary, alternate, queued, changed, predicted int
 	var acquireTimes, queueTimes []time.Duration
 	for _, sample := range samples {
 		acquireTimes = append(acquireTimes, sample.elapsed)
@@ -204,7 +204,7 @@ func benchmarkCacheDispatchBurst(b *testing.B, width int, scenario string) {
 			if sample.uid == "A" {
 				primary++
 			} else {
-				borrowed++
+				alternate++
 			}
 		}
 		if sample.queue > 0 {
@@ -219,13 +219,13 @@ func benchmarkCacheDispatchBurst(b *testing.B, width int, scenario string) {
 	b.ReportMetric(float64(successful), "successes")
 	b.ReportMetric(float64(failed), "failures")
 	b.ReportMetric(float64(primary)/denom*100, "primary-%")
-	b.ReportMetric(float64(borrowed)/denom*100, "borrow-%")
+	b.ReportMetric(float64(alternate)/denom*100, "alternate-%")
 	b.ReportMetric(float64(queued)/denom*100, "queued-%")
 	b.ReportMetric(float64(predicted)/denom, "predicted-tokens/request")
 	cacheDispatchReportTimes(b, "acquire", acquireTimes)
 	cacheDispatchReportTimes(b, "queue", queueTimes)
 	cacheDispatchReportTimes(b, "wave", waveDurations)
-	b.Logf("requests=%d success=%d failure=%d primary=%d borrowed=%d queued=%d changed_bindings=%d; budget=%s synthetic_release=%s", len(samples), successful, failed, primary, borrowed, queued, changed, budget, releaseAfter)
+	b.Logf("requests=%d success=%d failure=%d primary=%d alternate=%d queued=%d changed_bindings=%d; budget=%s synthetic_release=%s", len(samples), successful, failed, primary, alternate, queued, changed, budget, releaseAfter)
 	if changed != 0 {
 		b.Errorf("healthy sticky primary was replaced: %d requests", changed)
 	}

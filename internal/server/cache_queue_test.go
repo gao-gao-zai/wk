@@ -24,7 +24,7 @@ func TestQueueAlternativePrefillBudget(t *testing.T) {
 	plans[0], plans[1].CacheTokens = target, 24000
 	q = queueAlternatives(now, 5*time.Second, target, plans, cfg, states, nil)
 	if !q.ColdAt.IsZero() || q.ComparableAt.Sub(now) != 120*time.Millisecond || len(q.Comparable) != 1 || !q.Comparable[0].Related {
-		t.Fatalf("expected comparable borrow only: %+v", q)
+		t.Fatalf("expected comparable switch only: %+v", q)
 	}
 	target.CacheTokens = 5000
 	q = queueAlternatives(now, 5*time.Second, target, nil, cfg, states, nil)
@@ -37,7 +37,7 @@ func TestQueueAlternativePrefillBudget(t *testing.T) {
 	}
 }
 
-func TestCacheRouteEarlyBorrowKeepsHealthyBinding(t *testing.T) {
+func TestCacheRouteEarlySwitchRequiresSuccess(t *testing.T) {
 	const model = "deepseek-v4.1-flash"
 	p := routingPool()
 	p.SetMaxInFlight(1)
@@ -53,13 +53,13 @@ func TestCacheRouteEarlyBorrowKeepsHealthyBinding(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	a, err := c.acquire(ctx, nil, nil)
-	if err != nil || a == nil || a.UID != "B" || c.queueReason != "early_cold_borrow" || c.predicted != 0 || c.wait < 120*time.Millisecond {
-		t.Fatalf("borrow result %q, wait %v, err %v", c.queueReason, c.wait, err)
+	if err != nil || a == nil || a.UID != "B" || c.queueReason != "early_cold_switch" || c.predicted != 0 || c.wait < 120*time.Millisecond {
+		t.Fatalf("switch result %q, wait %v, err %v", c.queueReason, c.wait, err)
 	}
 	if err = c.release(a.UID); err != nil {
 		t.Fatal(err)
 	}
-	if l, ok := sess.LookupLease(key); !ok || l.UID != "A" {
+	if l, ok := sess.LookupLease(key); !ok || l != c.lease || l.UID != "A" {
 		t.Fatal("displaced healthy primary")
 	}
 	awaitRouteQueue(t, p, "A", 0)
