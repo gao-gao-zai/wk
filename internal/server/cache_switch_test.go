@@ -97,6 +97,8 @@ func TestChatStickySwitchStreamCompletion(t *testing.T) {
 		{"normalized synthesized end", partial, "A", false},
 		{"raw missing end", partial, "A", true},
 		{"raw upstream error", partial + errorFrame, "A", true},
+		{"raw error with numeric id", partial + strings.Replace(errorFrame, "{", `{"id":123,`, 1), "A", true},
+		{"raw empty response", "data: [DONE]\n\n", "A", true},
 		{"normalized upstream error", partial + errorFrame, "A", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

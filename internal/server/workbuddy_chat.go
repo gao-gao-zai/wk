@@ -460,6 +460,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			stats := newChatStatsReaderSince(rc, st.start)
 			streamErr := upstream.StreamWithOptionsAndID(w, stats, passthrough, upstreamHeaderID)
 			st.rawTerminal = stats.rawOutcome()
+			st.streamSwitchOK = stats.sawSentinel && stats.sawChoice && !stats.unparsedFrame
 			st.ttfb = stats.TTFB()
 			st.workBuddyTiming.firstFrame(st.start, stats.TTFB())
 			st.toks, _ = stats.Tokens()

@@ -470,7 +470,7 @@ func (c *chatRoute) success(st *chatStat, sent time.Time, cacheKnown bool) {
 			c.lease, _ = c.h.cfg.Session.BindIfAbsent(c.key, st.uid)
 		} else if st.uid == c.lease.UID {
 			c.h.cfg.Session.TouchIfCurrent(c.key, c.lease)
-		} else if st.mode == "stream" && st.rawTerminal != inference.Confirmed {
+		} else if st.mode == "stream" && !st.streamSwitchOK {
 			// Raw forwarding can return nil on an error frame or a truncated
 			// stream. A locally synthesized [DONE] cannot confirm completion.
 			c.switchResult = "unconfirmed"

@@ -184,6 +184,7 @@ type chatStat struct {
 	execution             *inference.Observation
 	converted             bool
 	rawTerminal           inference.Outcome
+	streamSwitchOK        bool
 	accounting            inference.Finalizer
 	chargeChecked         func(string, float64, bool) error
 	releaseChecked        func() inference.Outcome
@@ -477,6 +478,8 @@ type chatStatsReader struct {
 	seen           bool // 已见过首个 data 帧（TTFB 只记一次）
 	finished       bool // logical terminal reached; buffered bytes must not change usage
 	sawSentinel    bool
+	sawChoice      bool
+	unparsedFrame  bool
 	hasOutputUsage bool
 	hasUsage       bool // 末帧是否带 usage
 	tokens         int
@@ -544,6 +547,8 @@ func (s *chatStatsReader) parseSSELine(line string) {
 	// （各口径仍取 max）。json.RawMessage 不需要的字段直接不解码。
 	var chunk sseStatsChunk
 	if json.Unmarshal([]byte(payload), &chunk) != nil {
+		// A malformed stats field can mask an upstream error in raw mode.
+		s.unparsedFrame = true
 		return
 	}
 	// A single underlying Read may contain frames beyond the terminal event.
@@ -561,6 +566,7 @@ func (s *chatStatsReader) parseSSELine(line string) {
 		s.hasCredits = true
 	}
 	if len(chunk.Choices) > 0 {
+		s.sawChoice = true
 		if s.toolCallIDs == nil {
 			s.toolCallIDs = make(map[string]struct{})
 		}
@@ -774,6 +780,9 @@ func (s *chatStatsReader) Read(p []byte) (int, error) {
 				s.line = append(s.line, b)
 			} else {
 				s.line, s.overlong = nil, true
+				if !s.finished {
+					s.unparsedFrame = true
+				}
 			}
 		}
 	}
