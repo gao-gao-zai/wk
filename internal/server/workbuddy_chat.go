@@ -232,12 +232,11 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 				return
 			}
 			beforeRefresh := acct.Snapshot()
-			refreshCtx, cancelRefresh := route.beforeSend(r.Context())
+			refreshCtx := r.Context()
 			if route.pinnedUID != "" {
 				refreshCtx = upstream.WithChatProxyDeadline(refreshCtx, route.pinDeadline())
 			}
 			persisted, err := h.cfg.Upstream.RefreshForDispatch(refreshCtx, acct)
-			cancelRefresh()
 			if err != nil {
 				// Client cancellation is not an account failure. Return before
 				// applying refresh penalties or attempting another account; the

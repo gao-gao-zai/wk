@@ -470,6 +470,12 @@ func (c *Client) doJSON(req *http.Request, a *auth.Auth) (json.RawMessage, error
 	if err != nil {
 		return nil, err // D4：无可用节点，不回退直连
 	}
+	if timer, ok := req.Context().Value(refreshStartTimerKey{}).(*time.Timer); ok {
+		deadline, limited := req.Context().Value(chatProxyDeadlineKey{}).(time.Time)
+		if !limited || !timer.Stop() || !time.Now().Before(deadline) {
+			return nil, context.DeadlineExceeded
+		}
+	}
 	return doJSONWithClient(cli, req)
 }
 

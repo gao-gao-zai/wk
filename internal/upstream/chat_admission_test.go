@@ -2,15 +2,72 @@ package upstream
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"workbuddy2api/internal/auth"
 )
+
+type rotationStore struct{ auth.SharedAuthority }
+
+func (*rotationStore) Update(ctx context.Context, _ string, fn func(json.RawMessage) (json.RawMessage, error)) error {
+	if _, err := fn(nil); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func TestDispatchDeadlineDoesNotDiscardRotatedCredential(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "fixture.json")
+		raw := []byte(`{"accessToken":"old","refreshToken":"original","uid":"u","enterpriseId":"e"}`)
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		a, err := auth.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.FilePath = path
+		defer auth.SetSharedAuthority(&rotationStore{})()
+		var requests int
+		c := testClient(func(r *http.Request) (*http.Response, error) {
+			requests++
+			switch r.URL.Path {
+			case "/v2/plugin/auth/token/refresh":
+				time.Sleep(2 * time.Second)
+				return jsonResp(200, `{"code":0,"data":{"accessToken":"updated","refreshToken":"rotated","expiresIn":3600}}`), nil
+			case "/v2/plugin/account":
+				return jsonResp(200, `{"code":0,"data":{"uid":"u","enterpriseId":"e"}}`), nil
+			}
+			return nil, errors.New("unexpected request")
+		})
+		c.RefreshIdentityCheck = "strict"
+		ctx := WithChatProxyDeadline(t.Context(), time.Now().Add(time.Second))
+		persisted, err := c.RefreshForDispatch(ctx, a)
+		if !persisted || err != nil || requests != 2 {
+			t.Fatalf("refresh persisted=%t calls=%d error=%v", persisted, requests, err)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved, err := auth.Parse(b)
+		if err != nil || saved.Snapshot().RefreshToken != "rotated" {
+			t.Fatal("rotated credentials not committed")
+		}
+		if _, err := c.RefreshForDispatch(ctx, a); !errors.Is(err, context.DeadlineExceeded) || requests != 2 {
+			t.Fatal("late refresh allowed")
+		}
+	})
+}
 
 func TestChatAdmissionHeaderTimeoutDuringAuthorization(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

@@ -20,6 +20,8 @@ import (
 // its own deadline. They must not interpret this as an account failure.
 var ErrRefreshInterrupted = errors.New("shared refresh owner stopped")
 
+type refreshStartTimerKey struct{}
+
 // RefreshTokenContext coalesces overlapping refreshes of the same credential,
 // including separate Auth objects loaded from the same file. The key contains
 // only a digest; authority, region and token differences never share a flight.
@@ -34,6 +36,20 @@ func (c *Client) RefreshTokenContext(ctx context.Context, a *auth.Auth) error {
 func (c *Client) RefreshForDispatch(ctx context.Context, a *auth.Auth) (persisted bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
+	}
+	// Bound the wait for authority and proxy selection. Once the exchange
+	// starts, the provider may rotate the refresh token. Finish verification
+	// and persistence under the original caller and HTTP timeouts. Model
+	// dispatch independently rechecks its original absolute deadline.
+	if deadline, ok := ctx.Value(chatProxyDeadlineKey{}).(time.Time); ok {
+		if !time.Now().Before(deadline) {
+			return false, context.DeadlineExceeded
+		}
+		wait, cancel := context.WithCancel(ctx)
+		defer cancel()
+		timer := time.AfterFunc(time.Until(deadline), cancel)
+		defer timer.Stop()
+		ctx = context.WithValue(wait, refreshStartTimerKey{}, timer)
 	}
 	if enabled, err := a.RefreshShared(ctx, func(current auth.Credentials) (auth.Credentials, error) {
 		if strings.TrimSpace(current.RefreshToken) == "" {
@@ -162,6 +178,10 @@ func (c *Client) refreshWithIdentity(ctx context.Context, a *auth.Auth, before a
 			return next, fmt.Errorf("refresh identity unavailable: missing baseline uid")
 		}
 		return next, nil
+	}
+	if ctx.Value(refreshStartTimerKey{}) != nil {
+		ctx = context.WithValue(ctx, refreshStartTimerKey{}, nil)
+		ctx = context.WithValue(ctx, chatProxyDeadlineKey{}, nil)
 	}
 	return c.verifyRefreshedIdentity(ctx, before, next, check == "strict")
 }
