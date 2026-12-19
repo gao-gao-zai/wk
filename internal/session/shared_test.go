@@ -10,14 +10,19 @@ import (
 )
 
 type bindingAuthorityFixture struct {
-	mu   sync.Mutex
-	data map[string]json.RawMessage
-	fail bool
+	mu           sync.Mutex
+	data         map[string]json.RawMessage
+	fail         bool
+	updates      int
+	views        int
+	beforeChange func(context.Context)
+	commitErr    error
 }
 
 func (s *bindingAuthorityFixture) Update(ctx context.Context, key string, fn func(json.RawMessage) (json.RawMessage, error)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.updates++
 	if s.fail {
 		return errors.New("offline")
 	}
@@ -27,8 +32,14 @@ func (s *bindingAuthorityFixture) Update(ctx context.Context, key string, fn fun
 	if s.data == nil {
 		s.data = map[string]json.RawMessage{}
 	}
+	if s.beforeChange != nil {
+		s.beforeChange(ctx)
+	}
 	next, err := fn(append(json.RawMessage(nil), s.data[key]...))
 	if err == nil {
+		if s.commitErr != nil {
+			return s.commitErr
+		}
 		s.data[key] = append(json.RawMessage(nil), next...)
 	}
 	return err
@@ -36,6 +47,7 @@ func (s *bindingAuthorityFixture) Update(ctx context.Context, key string, fn fun
 func (s *bindingAuthorityFixture) View(_ context.Context, key string) (json.RawMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.views++
 	return append(json.RawMessage(nil), s.data[key]...), nil
 }
 

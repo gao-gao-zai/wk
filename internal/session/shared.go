@@ -27,6 +27,10 @@ type sharedBindings struct {
 func (r *Router) shared(fn func(*Router) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	return r.updateShared(ctx, fn)
+}
+
+func (r *Router) updateShared(ctx context.Context, fn func(*Router) error) error {
 	return r.cfg.Authority.Update(ctx, "session/bindings", func(raw json.RawMessage) (json.RawMessage, error) {
 		local, err := r.sharedRouter(raw)
 		if err != nil {

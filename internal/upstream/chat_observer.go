@@ -14,6 +14,7 @@ import (
 // The hook does not initiate response reads, issue requests, or change retries.
 type ChatObservation struct {
 	Phase           string
+	Dispatched      bool // final result only, after the last admission check
 	URL             string
 	RequestHeaders  http.Header
 	Body            []byte
@@ -103,10 +104,15 @@ func (r *observedChatStream) Close() error {
 
 type chatAdmissionKey struct{}
 
-// WithChatAdmission installs the caller's last check after potentially blocking
-// route selection. It runs synchronously before the single inference POST.
-func WithChatAdmission(ctx context.Context, admit func() error) context.Context {
-	return context.WithValue(ctx, chatAdmissionKey{}, admit)
+type chatAdmission struct {
+	check func(context.Context) error
+	start func() error
+}
+
+// WithChatAdmission reauthorizes after proxy selection. The header timer can
+// fire during this check. Only mark the POST started after rechecking reqCtx.
+func WithChatAdmission(ctx context.Context, check func(context.Context) error, start func() error) context.Context {
+	return context.WithValue(ctx, chatAdmissionKey{}, chatAdmission{check, start})
 }
 
 type chatObserverKey struct{}

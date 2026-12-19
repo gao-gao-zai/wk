@@ -495,10 +495,13 @@ func (w *captureWriter) WriteHeader(code int) {
 	}
 }
 func (w *captureWriter) Flush() {
+	_ = w.flushObserved()
+}
+func (w *captureWriter) flushObserved() error {
 	if w.status == 0 {
 		w.WriteHeader(200)
 	}
-	_ = http.NewResponseController(w.ResponseWriter).Flush()
+	return flushWorkBuddyWriter(w.ResponseWriter)
 }
 func (w *captureWriter) Write(p []byte) (int, error) {
 	if w.status == 0 {
@@ -627,7 +630,6 @@ func captureAttemptContext(ctx context.Context, uid string) context.Context {
 		}
 		if event.Phase == "request" {
 			s.addSecrets(event.RequestHeaders)
-			a.Dispatched = true
 			a.URL = safeCaptureText(event.URL, s.secrets)
 			a.RequestHeaders = safeCaptureHeaders(event.RequestHeaders, s.secrets)
 			a.Request = s.blob(event.Body, true)
@@ -640,6 +642,7 @@ func captureAttemptContext(ctx context.Context, uid string) context.Context {
 				a.BusinessCode = code
 			}
 		} else {
+			a.Dispatched = event.Dispatched
 			a.HTTP = event.Status
 			a.ResponseHeaders = safeCaptureHeaders(event.ResponseHeaders, s.secrets)
 			a.TransportError = event.Err != nil

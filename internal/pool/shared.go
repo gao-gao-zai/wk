@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
 	"workbuddy2api/internal/accountpolicy"
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/coordination"
@@ -22,13 +24,60 @@ import (
 // overlap mode every section reads the same PostgreSQL authority;
 // readers are exclusive too, because they must observe one coherent revision.
 type poolMutex struct {
-	local sync.Mutex
+	local poolLocalMutex
 	pool  *Pool
 }
+
+// Use one queue for ordinary and cancelable calls. Competing with a queued
+// Mutex.Lock via repeated TryLock makes admissions lose to later releases.
+// The permit serializes state access only, never the inference itself.
+type poolLocalMutex struct {
+	once   sync.Once
+	permit *semaphore.Weighted
+}
+
+func (m *poolLocalMutex) lock(ctx context.Context) error {
+	m.once.Do(func() { m.permit = semaphore.NewWeighted(1) })
+	return m.permit.Acquire(ctx, 1)
+}
+
+func (m *poolLocalMutex) Lock()   { _ = m.lock(context.Background()) }
+func (m *poolLocalMutex) Unlock() { m.permit.Release(1) }
 
 func (m *poolMutex) Lock() {
 	m.local.Lock()
 	m.beginLocked()
+}
+
+func (m *poolMutex) lockLocalContext(ctx context.Context) error {
+	return m.local.lock(ctx)
+}
+
+func (m *poolMutex) lockContext(ctx context.Context) error {
+	if err := m.lockLocalContext(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		m.local.Unlock()
+		return err
+	}
+	if m.pool != nil {
+		if s := m.pool.shared.Load(); s != nil {
+			if err := s.beginContext(m.pool, ctx); err != nil {
+				m.local.Unlock()
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (m *poolMutex) lockForRoute(ctx context.Context, route RouteRequest) error {
+	if route.NoAlternatives && ctx.Done() != nil {
+		return m.lockContext(ctx)
+	}
+	m.Lock()
+	return nil
 }
 
 func (m *poolMutex) beginLocked() {
@@ -84,15 +133,16 @@ type sharedAccount struct {
 	State stateAccount
 	// CredentialPath is non-secret metadata. Credentials remain exclusively in
 	// the shared auth directory, whose identity is validated before overlap.
-	CredentialPath       string
-	CredentialGeneration uint64 `json:",omitempty"`
-	Spent                float64
-	LastUsed             time.Time
-	BreakerUntil         time.Time
-	Fails, RetryCount    int
-	RecoveryID           uint64
-	Recovering           bool
-	RecoveryOwner        string
+	CredentialPath         string
+	CredentialGeneration   uint64 `json:",omitempty"`
+	Spent                  float64
+	LastUsed               time.Time
+	FirstAdmissionDeferred bool `json:",omitempty"`
+	BreakerUntil           time.Time
+	Fails, RetryCount      int
+	RecoveryID             uint64
+	Recovering             bool
+	RecoveryOwner          string
 }
 type sharedRoute struct {
 	Tenant, Prefix       string
@@ -125,10 +175,13 @@ type sharedState struct {
 	Routes       map[string]map[string]sharedRoute
 	ServiceTimes map[string]time.Duration
 	LastPickAt   time.Time
-	NextFence    uint64
-	Policy       sharedPolicy
-	Waiters      map[string][]sharedWaiter
-	Turns        map[string]sharedTurn
+	// Selection hints live with the lease. Older runtime writers can drop
+	// them during overlap, in which case the next first admission resumes LRU.
+	LastFirstAdmissionUID string `json:",omitempty"`
+	NextFence             uint64
+	Policy                sharedPolicy
+	Waiters               map[string][]sharedWaiter
+	Turns                 map[string]sharedTurn
 }
 
 func (p *Pool) SharedEnabled() bool { return p.shared.Load() != nil }
@@ -242,15 +295,24 @@ func (s *sharedPool) decodeState(raw []byte, state *sharedState) error {
 }
 
 func (s *sharedPool) begin(p *Pool) {
+	_ = s.beginContext(p, nil)
+}
+
+func (s *sharedPool) beginContext(p *Pool, admission context.Context) error {
 	// An ambiguous commit is a permanent fence for this process. It must not
 	// guess whether a state mutation succeeded and overwrite a newer revision.
 	if s.fault.Load() != nil {
 		s.hidden = p.byUID
 		p.byUID = map[string]*entry{}
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	s.cancel = cancel
+	// Cancel a blocked row acquisition, but detach before staging writes. A
+	// caller abandoning the slot must never cancel a transaction at commit.
+	var stop func() bool
+	if admission != nil {
+		stop = context.AfterFunc(admission, cancel)
+	}
 	var start time.Time
 	if s.observe != nil {
 		start = time.Now()
@@ -259,35 +321,44 @@ func (s *sharedPool) begin(p *Pool) {
 	if err == nil && s.observe != nil {
 		s.observe("begin", time.Since(start), 0)
 	}
-	if err != nil {
-		cancel()
-		s.cancel = nil
-		s.fail(err)
-		s.hidden = p.byUID
-		p.byUID = map[string]*entry{}
-		return
-	}
-	raw := tx.Value()
+	var raw json.RawMessage
 	var state sharedState
-	if err = s.decodeState(raw, &state); err == nil && ((state.Version != 1 && state.Version != 2) || state.Accounts == nil || state.Leases == nil) {
-		err = errors.New("incompatible shared pool state")
-	}
 	if err == nil {
-		s.observations, err = restoreObservations(tx, &state)
+		raw = tx.Value()
+		if err = s.decodeState(raw, &state); err == nil && ((state.Version != 1 && state.Version != 2) || state.Accounts == nil || state.Leases == nil) {
+			err = errors.New("incompatible shared pool state")
+		}
+	}
+	var currentObservations observations
+	if err == nil {
+		currentObservations, err = restoreObservations(tx, &state)
 	}
 	var reaped bool
 	if err == nil {
 		reaped, err = s.reap(&state)
 	}
+	if stop != nil {
+		stop()
+		if requestErr := admission.Err(); requestErr != nil && (err == nil || errors.Is(ctx.Err(), context.Canceled)) {
+			if tx != nil {
+				_ = tx.Rollback()
+			}
+			cancel()
+			return requestErr
+		}
+	}
 	if err != nil {
-		tx.Rollback()
+		if tx != nil {
+			_ = tx.Rollback()
+		}
 		cancel()
-		s.cancel = nil
 		s.fail(err)
 		s.hidden = p.byUID
 		p.byUID = map[string]*entry{}
-		return
+		return nil
 	}
+	s.cancel = cancel
+	s.observations = currentObservations
 	s.tx = tx
 	s.state = state
 	// Only a failed transaction needs a rollback decode. Keep the original row
@@ -307,6 +378,7 @@ func (s *sharedPool) begin(p *Pool) {
 		baseline.Accounts[uid] = canonicalSharedAccount(account)
 	}
 	s.baseline = cloneSharedBaseline(baseline)
+	return nil
 }
 
 func (s *sharedPool) finish(p *Pool) {
@@ -390,7 +462,7 @@ func (s *sharedPool) capture(p *Pool) sharedState {
 		if e.credentialGeneration > 0 || e.policy.Custom() || e.label != "" || e.deleting || len(e.pendingGroups) > 0 {
 			r.Version = 2
 		}
-		r.Accounts[uid] = canonicalSharedAccount(sharedAccount{State: p.stateAccountOfLocked(e), CredentialPath: path, CredentialGeneration: e.credentialGeneration, Spent: e.spent, LastUsed: e.lastUsed, BreakerUntil: e.breakerUntil, Fails: e.fails, RetryCount: e.retryCount, RecoveryID: e.authRecoveryID, Recovering: e.authRecovering, RecoveryOwner: owner})
+		r.Accounts[uid] = canonicalSharedAccount(sharedAccount{State: p.stateAccountOfLocked(e), CredentialPath: path, CredentialGeneration: e.credentialGeneration, Spent: e.spent, LastUsed: e.lastUsed, FirstAdmissionDeferred: e.firstAdmissionDeferred, BreakerUntil: e.breakerUntil, Fails: e.fails, RetryCount: e.retryCount, RecoveryID: e.authRecoveryID, Recovering: e.authRecovering, RecoveryOwner: owner})
 	}
 	for uid, routes := range p.routeLeases {
 		r.Routes[uid] = map[string]sharedRoute{}
@@ -400,6 +472,7 @@ func (s *sharedPool) capture(p *Pool) sharedState {
 	}
 	r.ServiceTimes = p.serviceTimes
 	r.LastPickAt = p.lastPickAt
+	r.LastFirstAdmissionUID = p.lastFirstAdmissionUID
 	r.Waiters = map[string][]sharedWaiter{}
 	r.Turns = map[string]sharedTurn{}
 	for uid, q := range p.waiters {
@@ -440,6 +513,7 @@ func (s *sharedPool) restoreAt(p *Pool, r sharedState, sampledAt time.Time) {
 		}
 		v := account.State
 		e := &entry{a: a, credentialGeneration: account.CredentialGeneration, disableCause: v.DisableCause, policy: loadPolicy(v.Scheduling), label: v.Label, unknownCharges: v.UnknownCharges, chargeRevision: v.ChargeRevision, pendingGroups: v.PendingGroups, deleting: v.Deleting, credits: v.Credits, capacitySize: v.CapacitySize, capacityRemain: v.CapacityRemain, capacityUsed: v.CapacityUsed, cycleCapacitySize: v.CycleCapacitySize, cycleCapacityRemain: v.CycleCapacityRemain, cycleCapacityUsed: v.CycleCapacityUsed, creditUpdatedAt: v.CreditUpdatedAt, disabled: v.Disabled, reason: v.Reason, until: v.Until, coolKind: v.CoolKind, modelCooldowns: loadModelCooldownsAt(v.ModelCooldowns, sampledAt), successCount: v.SuccessCount, errTotal: v.ErrTotal, lastErr: v.LastErr, lastSuccess: v.LastSuccess, riskStrikes: v.RiskStrikes, authUntil: v.AuthUntil, spent: account.Spent, lastUsed: account.LastUsed, breakerUntil: account.BreakerUntil, fails: account.Fails, retryCount: account.RetryCount, authRecoveryID: account.RecoveryID, authRecovering: account.Recovering}
+		e.firstAdmissionDeferred = account.FirstAdmissionDeferred
 		next[uid] = e
 	}
 	for _, lease := range r.Leases {
@@ -462,6 +536,7 @@ func (s *sharedPool) restoreAt(p *Pool, r sharedState, sampledAt time.Time) {
 		p.serviceTimes = map[string]time.Duration{}
 	}
 	p.lastPickAt = r.LastPickAt
+	p.lastFirstAdmissionUID = r.LastFirstAdmissionUID
 	p.waiters = map[string][]*slotWaiter{}
 	p.queueTurns = map[string]*queueTurn{}
 	p.totalWaiters = 0
@@ -552,24 +627,52 @@ func (s *sharedPool) reap(r *sharedState) (bool, error) {
 // AcquireShared selects and reserves with one authority transaction. It never
 // waits for a release-wide drain and never returns an uncommitted reservation.
 func (p *Pool) AcquireShared(model string, r RouteRequest, tried, allow map[string]bool, preferredUID string, useRoute bool) (*auth.Auth, Lease, error) {
+	return p.acquireShared(nil, model, r, tried, allow, preferredUID, useRoute)
+}
+
+// AcquireSharedContext also bounds lock acquisition by ctx. Once a lease is
+// staged, commit is owned by the pool. Cancellation after commit releases it.
+func (p *Pool) AcquireSharedContext(ctx context.Context, model string, r RouteRequest, tried, allow map[string]bool, preferredUID string, useRoute bool) (*auth.Auth, Lease, error) {
+	return p.acquireShared(ctx, model, r, tried, allow, preferredUID, useRoute)
+}
+
+func (p *Pool) acquireShared(ctx context.Context, model string, r RouteRequest, tried, allow map[string]bool, preferredUID string, useRoute bool) (*auth.Auth, Lease, error) {
 	if !p.SharedEnabled() {
 		return nil, Lease{}, errors.New("shared pool is not enabled")
 	}
-	p.mu.Lock()
+	if ctx == nil {
+		p.mu.Lock()
+	} else if err := p.mu.lockContext(ctx); err != nil {
+		return nil, Lease{}, err
+	}
 	s := p.shared.Load()
 	if err := p.SharedError(); err != nil {
 		p.mu.Unlock()
 		return nil, Lease{}, err
 	}
+	if ctx != nil && ctx.Err() != nil {
+		p.mu.Unlock()
+		return p.finishSharedAcquire(ctx, nil, Lease{})
+	}
 	model = normalizeModel(model)
 	// A candidate may not yet have observed an account added by the owner.
-	excluded := make(map[string]bool, len(tried))
-	for k, v := range tried {
-		excluded[k] = v
-	}
-	for uid, e := range p.byUID {
-		if e.a.Snapshot().FilePath == "" {
-			excluded[uid] = true
+	excluded := tried
+	if preferredUID != "" && useRoute && r.NoAlternatives {
+		// This request cannot use a different account, including for soft
+		// reservations. Check the local attachment of the target alone.
+		if e := p.byUID[preferredUID]; e == nil || e.a.Snapshot().FilePath == "" {
+			p.mu.Unlock()
+			return p.finishSharedAcquire(ctx, nil, Lease{})
+		}
+	} else {
+		excluded = make(map[string]bool, len(tried))
+		for k, v := range tried {
+			excluded[k] = v
+		}
+		for uid, e := range p.byUID {
+			if e.a.Snapshot().FilePath == "" {
+				excluded[uid] = true
+			}
 		}
 	}
 	var a *auth.Auth
@@ -608,11 +711,24 @@ func (p *Pool) AcquireShared(model string, r RouteRequest, tried, allow map[stri
 		lease = p.reserveSharedLocked(s, a.UID, r, useRoute, nonce)
 	}
 	p.mu.Unlock()
+	return p.finishSharedAcquire(ctx, a, lease)
+}
+
+func (p *Pool) finishSharedAcquire(ctx context.Context, a *auth.Auth, lease Lease) (*auth.Auth, Lease, error) {
 	if err := p.SharedError(); err != nil {
 		if lease.ID != "" {
 			return nil, Lease{}, &accountpolicy.LeaseAdmissionError{Cause: err}
 		}
 		return nil, Lease{}, err
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			if lease.ID != "" {
+				releaseErr := p.ReleaseLease(lease)
+				return nil, Lease{}, &accountpolicy.LeaseAdmissionError{Cause: err, ReleaseConfirmed: releaseErr == nil}
+			}
+			return nil, Lease{}, err
+		}
 	}
 	return a, lease, nil
 }
@@ -736,13 +852,18 @@ func (p *Pool) waitAcquireShared(ctx context.Context, uid, model string, maxPend
 				changed = nil
 			}
 		}
+		if route.NoAlternatives && ctx.Err() != nil {
+			return nil, Lease{}, ctx.Err()
+		}
 		if err := recheckRouteScope(allow, recheck); err != nil {
 			return nil, Lease{}, err
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, Lease{}, err
 		}
-		p.mu.Lock()
+		if err := p.mu.lockForRoute(ctx, route); err != nil {
+			return nil, Lease{}, err
+		}
 		s := p.shared.Load()
 		if err := p.SharedError(); err != nil {
 			p.mu.Unlock()
@@ -764,6 +885,7 @@ func (p *Pool) waitAcquireShared(ctx context.Context, uid, model string, maxPend
 		}
 		var waiter *slotWaiter
 		if !registered {
+			strategy.alternatives.Sample.record(ctx, uid, len(p.waiters[uid]), e)
 			// A busy plan may have cleared between observation and registration.
 			// In that case we consume no queue capacity, even if unrelated queues
 			// have filled the global budget. Existing waiters always take priority.
@@ -813,14 +935,7 @@ func (p *Pool) waitAcquireShared(ctx context.Context, uid, model string, maxPend
 			s.state.Leases[id] = sharedLease{lease, actual, true}
 			a := e.a
 			p.mu.Unlock()
-			if err := p.SharedError(); err != nil {
-				return nil, Lease{}, &accountpolicy.LeaseAdmissionError{Cause: err}
-			}
-			if err := ctx.Err(); err != nil {
-				releaseErr := p.ReleaseLease(lease)
-				return nil, Lease{}, &accountpolicy.LeaseAdmissionError{Cause: err, ReleaseConfirmed: releaseErr == nil}
-			}
-			return a, lease, nil
+			return p.finishSharedAcquire(ctx, a, lease)
 		}
 		// In a saturated pool there is no reason to wake every waiter at the
 		// grace boundary. A later release wakes this generation via Changes.

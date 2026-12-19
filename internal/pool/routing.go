@@ -51,11 +51,41 @@ type queueTurn struct {
 type RoutingState struct {
 	UID            string
 	Healthy        bool
+	Unattached     bool // shared credential is not available to this member
+	Weight         float64
 	InFlight       int
 	Limit          int
 	Waiting        int
 	ActiveSessions int
 	HotSessions    int
+}
+
+// RoutingAccount is the minimum information needed to intersect a caller's
+// selection with attached accounts and enforce region-wide holds.
+type RoutingAccount struct {
+	UID, Region       string
+	Disabled, Cooling bool
+}
+
+func (p *Pool) RoutingAccounts(ctx context.Context, allow map[string]bool) ([]RoutingAccount, error) {
+	scope := maps.Clone(allow)
+	var out []RoutingAccount
+	if err := p.readCurrentContext(ctx, func() {
+		now := time.Now()
+		for uid, e := range p.byUID {
+			if e.a == nil || scope != nil && !scope[uid] {
+				continue
+			}
+			out = append(out, RoutingAccount{UID: uid, Region: e.a.Region(), Disabled: e.disabled,
+				Cooling: now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.authUntil) || e.authRecovering})
+		}
+	}); err != nil {
+		return nil, err
+	}
+	if err := p.SharedError(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (p *Pool) HealthyUIDs() []string { return p.HealthyUIDsForModel("") }
@@ -87,6 +117,20 @@ func (p *Pool) RoutingStates(model string, allow map[string]bool) []RoutingState
 	return out
 }
 
+// RoutingStatesContext retains shared read coalescing. An expired reader does
+// not keep the batch alive or receive its result after the deadline.
+func (p *Pool) RoutingStatesContext(ctx context.Context, model string, allow map[string]bool) ([]RoutingState, error) {
+	scope := maps.Clone(allow)
+	var out []RoutingState
+	if err := p.readCurrentContext(ctx, func() { out = p.routingStatesLocked(model, scope) }); err != nil {
+		return nil, err
+	}
+	if err := p.SharedError(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (p *Pool) routingStatesLocked(model string, allow map[string]bool) []RoutingState {
 	now := time.Now()
 	out := make([]RoutingState, 0, len(p.byUID))
@@ -95,7 +139,11 @@ func (p *Pool) routingStatesLocked(model string, allow map[string]bool) []Routin
 			continue
 		}
 		active, hot := p.routePressureLocked(uid, now)
-		out = append(out, RoutingState{UID: uid, Healthy: e.healthyForModel(normalizeModel(model), now), InFlight: int(e.inFlight.Load()), Limit: p.maxInFlight, Waiting: len(p.waiters[uid]), ActiveSessions: active, HotSessions: hot})
+		out = append(out, RoutingState{
+			UID: uid, Healthy: e.healthyForModel(normalizeModel(model), now),
+			Unattached: p.SharedEnabled() && e.a.Snapshot().FilePath == "", Weight: e.policy.WeightFactor(),
+			InFlight: int(e.inFlight.Load()), Limit: p.maxInFlight, Waiting: len(p.waiters[uid]), ActiveSessions: active, HotSessions: hot,
+		})
 	}
 	return out
 }
@@ -187,7 +235,13 @@ func (p *Pool) waitLocalRoute(ctx context.Context, uid, model string, maxPending
 	}
 	model = normalizeModel(model)
 	w := &slotWaiter{notify: make(chan struct{}, 1), route: route, enqueued: time.Now()}
-	p.mu.Lock()
+	if err := p.mu.lockForRoute(ctx, route); err != nil {
+		return nil, err
+	}
+	if route.NoAlternatives && ctx.Err() != nil {
+		p.mu.Unlock()
+		return nil, ctx.Err()
+	}
 	e := p.byUID[uid]
 	if e == nil || !e.healthyForModel(model, time.Now()) {
 		p.mu.Unlock()
@@ -201,6 +255,7 @@ func (p *Pool) waitLocalRoute(ctx context.Context, uid, model string, maxPending
 		p.mu.Unlock()
 		return nil, ErrRouteReserved
 	}
+	alternatives.Sample.record(ctx, uid, len(p.waiters[uid]), e)
 	if len(p.waiters[uid]) >= maxPending || p.totalWaiters >= maxTotal {
 		p.mu.Unlock()
 		return nil, ErrWaitQueueFull
@@ -233,12 +288,24 @@ func (p *Pool) waitLocalRoute(ctx context.Context, uid, model string, maxPending
 			timer.Stop()
 		}
 	}()
-	defer func() { p.mu.Lock(); p.removeWaiterLocked(uid, w); p.mu.Unlock() }()
+	registered := true
+	defer func() {
+		if registered {
+			p.mu.Lock()
+			p.removeWaiterLocked(uid, w)
+			p.mu.Unlock()
+		}
+	}()
 	for {
+		if route.NoAlternatives && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err := recheckRouteScope(allow, recheck); err != nil {
 			return nil, err
 		}
-		p.mu.Lock()
+		if err := p.mu.lockForRoute(ctx, route); err != nil {
+			return nil, err
+		}
 		if err := ctx.Err(); err != nil {
 			p.mu.Unlock()
 			return nil, err
@@ -261,6 +328,12 @@ func (p *Pool) waitLocalRoute(ctx context.Context, uid, model string, maxPending
 			p.startRouteLocked(selected, actual, now)
 			a := e.a
 			p.removeWaiterLocked(uid, w)
+			registered = false
+			if route.NoAlternatives && ctx.Err() != nil {
+				_ = p.releaseRouteLocked(selected, actual)
+				p.mu.Unlock()
+				return nil, ctx.Err()
+			}
 			p.mu.Unlock()
 			return a, nil
 		}

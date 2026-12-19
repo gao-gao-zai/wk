@@ -79,7 +79,7 @@ func (p *Pool) ReadDisplay(ctx context.Context, model string) (DisplaySnapshot, 
 	}
 	readCtx, cancel := context.WithTimeout(ctx, displayMaxAge)
 	defer cancel()
-	if err := p.lockDisplay(readCtx); err != nil {
+	if err := p.mu.lockLocalContext(readCtx); err != nil {
 		return DisplaySnapshot{}, err
 	}
 	out := p.displayLocked(model, int64(p.versionC), time.Now())
@@ -91,29 +91,6 @@ func (p *Pool) ReadDisplay(ctx context.Context, model string) (DisplaySnapshot, 
 		return DisplaySnapshot{}, ErrDisplayExpired
 	}
 	return out, nil
-}
-
-// A shared authority transaction can hold the local mutex for its 10s budget.
-// Display requests must honor their own shorter deadline while that happens.
-func (p *Pool) lockDisplay(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if p.mu.local.TryLock() {
-		return nil
-	}
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-			if p.mu.local.TryLock() {
-				return nil
-			}
-		}
-	}
 }
 
 func (p *Pool) displayLocked(model string, revision int64, sampledAt time.Time) DisplaySnapshot {

@@ -197,20 +197,21 @@ func (h *Handler) noteAccountRestriction(account *auth.Auth, body string, health
 
 // workBuddyDispatchAllow filters paused regions without disclosing other
 // groups' account state. An unpaused region can continue serving independently.
-func (h *Handler) workBuddyDispatchAllow(allow map[string]bool) (map[string]bool, time.Duration, string) {
+func (h *Handler) workBuddyDispatchAllow(ctx context.Context, allow map[string]bool) (map[string]bool, time.Duration, string, error) {
 	if remaining := h.waf.remaining(); remaining > 0 {
-		return allow, remaining, "upstream_waf_hold"
+		return allow, remaining, "upstream_waf_hold", nil
 	}
 	if h.cfg.RestrictionHold <= 0 || h.cfg.Pool == nil || !h.restrictions.active(time.Now()) {
-		return allow, 0, ""
+		return allow, 0, "", ctx.Err()
+	}
+	accounts, err := h.cfg.Pool.RoutingAccounts(ctx, allow)
+	if err != nil {
+		return nil, 0, "", err
 	}
 	var blocked time.Duration
 	filtered := map[string]bool{}
 	servable := false
-	for _, account := range h.cfg.Pool.List() {
-		if allow != nil && !allow[account.UID] {
-			continue
-		}
+	for _, account := range accounts {
 		if remaining := h.restrictions.remaining(account.Region); remaining > 0 {
 			if blocked == 0 || remaining < blocked {
 				blocked = remaining
@@ -223,12 +224,12 @@ func (h *Handler) workBuddyDispatchAllow(allow map[string]bool) (map[string]bool
 		}
 	}
 	if blocked == 0 {
-		return allow, 0, ""
+		return allow, 0, "", nil
 	}
 	if !servable {
-		return filtered, blocked, "upstream_restriction_hold"
+		return filtered, blocked, "upstream_restriction_hold", nil
 	}
-	return filtered, 0, ""
+	return filtered, 0, "", nil
 }
 
 func writeChatRiskHold(w http.ResponseWriter, st *chatStat, remaining time.Duration, code string) {

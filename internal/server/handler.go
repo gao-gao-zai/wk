@@ -834,6 +834,11 @@ func securityHeaders(h http.Header) {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if protocol := workBuddyOutputProtocol(r); protocol != "" {
+		var output *workBuddyOutput
+		r, output = withWorkBuddyOutput(r, protocol)
+		defer output.log(r.Context())
+	}
 	securityHeaders(w.Header())
 	w.Header().Add("Link", `</legal/license>; rel="license", </legal>; rel="describedby"`)
 	h.mux.ServeHTTP(w, r)

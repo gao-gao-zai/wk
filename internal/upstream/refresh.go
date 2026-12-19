@@ -16,12 +16,24 @@ import (
 	"workbuddy2api/internal/auth"
 )
 
+// ErrRefreshInterrupted tells other waiters that the refresh owner reached
+// its own deadline. They must not interpret this as an account failure.
+var ErrRefreshInterrupted = errors.New("shared refresh owner stopped")
+
 // RefreshTokenContext coalesces overlapping refreshes of the same credential,
 // including separate Auth objects loaded from the same file. The key contains
 // only a digest; authority, region and token differences never share a flight.
 func (c *Client) RefreshTokenContext(ctx context.Context, a *auth.Auth) error {
+	_, err := c.RefreshForDispatch(ctx, a)
+	return err
+}
+
+// RefreshForDispatch reports whether the credential authority already owns
+// persistence. Re-saving a shared refresh would start a second, unbudgeted
+// write after the credential transaction has committed.
+func (c *Client) RefreshForDispatch(ctx context.Context, a *auth.Auth) (persisted bool, err error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	if enabled, err := a.RefreshShared(ctx, func(current auth.Credentials) (auth.Credentials, error) {
 		if strings.TrimSpace(current.RefreshToken) == "" {
@@ -29,8 +41,12 @@ func (c *Client) RefreshTokenContext(ctx context.Context, a *auth.Auth) error {
 		}
 		return c.refreshCredential(ctx, authFromCredentials(current), current)
 	}); enabled {
-		return err
+		return err == nil, err
 	}
+	return false, c.refreshLocal(ctx, a)
+}
+
+func (c *Client) refreshLocal(ctx context.Context, a *auth.Auth) error {
 	before := a.Snapshot()
 	if strings.TrimSpace(before.RefreshToken) == "" {
 		return fmt.Errorf("no refreshToken")
@@ -50,10 +66,10 @@ func (c *Client) RefreshTokenContext(ctx context.Context, a *auth.Auth) error {
 			return current, nil
 		}
 		next, err := c.refreshCredential(ctx, a, before)
-		if err != nil {
-			return nil, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, errors.Join(ErrRefreshInterrupted, ctxErr)
 		}
-		if err := ctx.Err(); err != nil {
+		if err != nil {
 			return nil, err
 		}
 		if !a.ApplyRefreshIfCurrent(before, next) {

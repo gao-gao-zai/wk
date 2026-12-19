@@ -785,8 +785,9 @@ func run() (resultErr error) {
 		CacheRouting: cacheroute.Config{
 			Disabled: !cfg.CacheRouting.Enabled, Shadow: cfg.CacheRouting.Shadow, Salt: routeSalt,
 			WaitTimeout: cfg.CacheWaitTimeout, MaxPending: cfg.CacheRouting.MaxPending,
-			MaxPendingTotal: cfg.CacheRouting.MaxPendingTotal,
-			MaxCandidates:   cfg.CacheRouting.MaxCandidates, MaxCacheLoss: cfg.CacheRouting.MaxCacheLoss,
+			PinnedWaitTimeout: cfg.CachePinnedWaitTimeout,
+			MaxPendingTotal:   cfg.CacheRouting.MaxPendingTotal,
+			MaxCandidates:     cfg.CacheRouting.MaxCandidates, MaxCacheLoss: cfg.CacheRouting.MaxCacheLoss,
 			TTL: cfg.CachePrefixTTL, MaxEntries: cfg.CacheRouting.MaxEntries,
 			InitialPrefillTPS:    cfg.CacheRouting.InitialPrefillTPS,
 			ProtectionDisabled:   !cfg.CacheRouting.SessionProtection,

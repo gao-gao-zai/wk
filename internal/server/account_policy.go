@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,25 +15,72 @@ import (
 	"workbuddy2api/internal/provider"
 )
 
-func (h *Handler) workBuddyScope(r *http.Request) (map[string]bool, bool) {
-	scope, err := h.currentProviderScope(r)
-	original := scopeFromRequest(r)
-	if err != nil || scope.kind != original.kind || scope.group != original.group || !providerAllowed(scope, provider.WorkBuddy) {
-		return nil, false
+func (h *Handler) workBuddyScopeContext(ctx context.Context, r *http.Request) (map[string]bool, error) {
+	return h.workBuddyScopeWithMembership(ctx, r, nil)
+}
+
+func (h *Handler) workBuddyScopeWithMembership(ctx context.Context, r *http.Request, member *groups.RoutingMembership) (map[string]bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if scope.kind == "group" && h.cfg.Groups == nil {
-		return nil, false
+	scope := scopeFromRequest(r)
+	store := h.cfg.Groups
+	frontend := false
+	if !scope.adminKey && (scope.kind == "playground" || scope.kind == "admin" && scope.keyID == "") {
+		frontend = h.frontendSession(r.WithContext(ctx))
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
-	allow := h.allowSet(scope)
-	if h.cfg.Groups != nil && h.cfg.Groups.CheckShared() != nil {
-		return nil, false
+	var selection map[string]bool
+	var token, keyID string
+	switch {
+	case scope.kind == "playground":
+		if !(scope.adminKey && h.validAPIKey(r) || frontend) {
+			return nil, pool.ErrRouteScopeRevoked
+		}
+		selection = make(map[string]bool, len(scope.selection))
+		if h.cfg.Pool != nil {
+			accounts, err := h.cfg.Pool.RoutingAccounts(ctx, scope.selection)
+			if err != nil {
+				return nil, err
+			}
+			for _, a := range accounts {
+				if scope.selection[a.UID] && (scope.accountUID == "" || scope.accountUID == a.UID) {
+					selection[a.UID] = true
+				}
+			}
+		}
+	case scope.kind == "admin" && scope.adminKey:
+		if !h.validAPIKey(r) {
+			return nil, pool.ErrRouteScopeRevoked
+		}
+	case scope.keyID != "" && (scope.kind == "group" && scope.group != "" || scope.kind == "admin" && scope.group == ""):
+		var bearer bool
+		token, bearer = strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if store == nil || !bearer || h.validAPIKey(r) {
+			return nil, pool.ErrRouteScopeRevoked
+		}
+		keyID = scope.keyID
+	case scope.kind == "admin" && frontend:
+	default:
+		return nil, pool.ErrRouteScopeRevoked
 	}
-	return allow, true
+	if store == nil {
+		if selection != nil && scope.group != "" && scope.group != groups.DefaultGroup {
+			clear(selection)
+		}
+		return selection, ctx.Err()
+	}
+	grants, allow, err := store.ReadRoutingScope(ctx, token, keyID, scope.group, selection, member)
+	if errors.Is(err, groups.ErrNotFound) || err == nil && keyID != "" && !provider.Allows(grants, provider.WorkBuddy) {
+		return nil, pool.ErrRouteScopeRevoked
+	}
+	return allow, err
 }
 
 func (h *Handler) canDispatchWorkBuddy(r *http.Request, a *auth.Auth, model string) bool {
-	allow, ok := h.workBuddyScope(r)
-	return ok && (allow == nil || allow[a.UID]) && h.cfg.Pool.DispatchAllowed(a, model) && h.cfg.Pool.SharedError() == nil
+	return (&chatRoute{h: h, model: model}).authorize(r, a) == nil
 }
 
 func rejectScope(w http.ResponseWriter, st *chatStat) {

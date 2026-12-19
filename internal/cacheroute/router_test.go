@@ -34,6 +34,38 @@ func state(uid string, full bool) pool.RoutingState {
 	return pool.RoutingState{UID: uid, Healthy: true, Limit: 1, InFlight: n}
 }
 
+func TestCachePinLocalCheckBeforePoolReread(t *testing.T) {
+	r := testRouter(t, Config{})
+	doc := prompt("short")
+	trace := r.Build("scope", "m", doc)
+	if r.MayPin(trace, 24400) {
+		t.Fatal("empty index has no match")
+	}
+	r.Observe("A", trace, 24400, 24400, 0, true, 0, time.Second)
+	if r.MayPin(trace, 24400) {
+		t.Fatal("exact boundary triggered pin")
+	}
+	r.Observe("B", trace, 24401, 24401, 0, true, 0, time.Second)
+	appendMessage(doc, "assistant", "more")
+	if !r.MayPin(r.Build("scope", "m", doc), 24400) || r.MayPin(r.Build("other", "m", doc), 24400) || r.MayPin(r.Build("scope", "other", doc), 24400) {
+		t.Fatal("large match lost or crossed scope")
+	}
+	// This is only a hint. An ineligible match cannot authorize a switch.
+	_, best := r.PlansWithBest("A", trace, []pool.RoutingState{state("A", false)}, nil)
+	if best.UID != "A" || best.CacheTokens != 24400 {
+		t.Fatal("out-of-scope account affected authority")
+	}
+	r.Observe("B", trace, 24401, 0, 24401, true, 0, time.Second)
+	if r.MayPin(trace, 24400) {
+		t.Fatal("failed to apply confidence")
+	}
+	r.Observe("C", trace, 32000, 32000, 0, true, 0, time.Second)
+	r.roots[trace.Root]["C"].at = time.Now().Add(-r.cfg.TTL - time.Second)
+	if r.MayPin(trace, 24400) {
+		t.Fatal("expired record triggered a recheck")
+	}
+}
+
 func TestPrefixSurvivesAppendAndRejectsDifferentTasksOrSettings(t *testing.T) {
 	r := testRouter(t, Config{})
 	doc := prompt("task-a")

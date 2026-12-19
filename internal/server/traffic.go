@@ -61,16 +61,21 @@ func (w *trafficWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 func (w *trafficWriter) Flush() {
+	_ = w.flushObserved()
+}
+func (w *trafficWriter) flushObserved() error {
 	if w.status == 0 {
 		w.WriteHeader(http.StatusOK)
 	}
 	if w.writeErr != nil {
-		return
+		return w.writeErr
 	}
-	if err := http.NewResponseController(w.ResponseWriter).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
 		w.writeErr = err
 		w.observation.RecordOutput(inference.Failed)
 	}
+	return err
 }
 
 func (h *Handler) observeClientRequest(next http.HandlerFunc, w http.ResponseWriter, r *http.Request) {
@@ -110,11 +115,17 @@ func (h *Handler) observeClientRequest(next http.HandlerFunc, w http.ResponseWri
 }
 
 func (h *Handler) beginTrafficAttempt(ctx context.Context, st *chatStat, uid, name string, started time.Time) context.Context {
-	entities := []traffic.Entity{{Dimension: "account", ID: uid, Name: maskPhonesIn(name)}}
+	var memberships []string
 	if h.cfg.Groups != nil {
-		for _, group := range h.cfg.Groups.AccountGroups(uid) {
-			entities = append(entities, traffic.Entity{Dimension: "account_group", ID: group, Name: group})
-		}
+		memberships = h.cfg.Groups.AccountGroups(uid)
+	}
+	return h.beginTrafficAttemptWithGroups(ctx, st, uid, name, started, memberships)
+}
+
+func (h *Handler) beginTrafficAttemptWithGroups(ctx context.Context, st *chatStat, uid, name string, started time.Time, memberships []string) context.Context {
+	entities := []traffic.Entity{{Dimension: "account", ID: uid, Name: maskPhonesIn(name)}}
+	for _, group := range memberships {
+		entities = append(entities, traffic.Entity{Dimension: "account_group", ID: group, Name: group})
 	}
 	if len(entities) == 1 {
 		entities = append(entities, traffic.Entity{Dimension: "account_group", ID: "default", Name: "default"})
@@ -185,7 +196,9 @@ func (s *chatStat) finishTraffic(status int, elapsed time.Duration) {
 	case "estimated":
 		c.CreditsEstimated = s.creditsConsumed
 	default:
-		c.CreditUnknownRequests = 1
+		if s.upstreamAttempts != 0 || s.errorCode != "cache_account_unavailable" {
+			c.CreditUnknownRequests = 1
+		}
 	}
 	if s.trafficResult != nil {
 		copy := c

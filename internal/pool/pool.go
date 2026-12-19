@@ -117,33 +117,34 @@ type CreditDetail struct {
 }
 
 type entry struct {
-	policy               accountpolicy.Scheduling
-	label                string
-	unknownCharges       int
-	chargeRevision       uint64
-	credentialGeneration uint64
-	disableCause         string
-	pendingGroups        []string
-	deleting             bool
-	a                    *auth.Auth
-	credits              int64
-	capacitySize         int64
-	capacityRemain       int64
-	capacityUsed         int64
-	cycleCapacitySize    int64
-	cycleCapacityRemain  int64
-	cycleCapacityUsed    int64
-	creditUpdatedAt      time.Time
-	successCount         int64     // 累计成功
-	errTotal             int64     // 累计错误（供成功率权重 successRate = successCount/(successCount+errTotal)，不清零）
-	lastErr              time.Time // 最近一次错误时间
-	lastSuccess          time.Time // 最近一次成功时间
-	coolKind             CoolKind
-	until                time.Time // 冷却截止（即时冷却：CoolSoft / CoolRateLimit / CoolHard）
-	disabled             bool
-	reason               string
-	modelCooldowns       map[string]modelCooldown
-	lastUsed             time.Time // 最近被选中时刻（防并发撞号）
+	policy                 accountpolicy.Scheduling
+	label                  string
+	unknownCharges         int
+	chargeRevision         uint64
+	credentialGeneration   uint64
+	disableCause           string
+	pendingGroups          []string
+	deleting               bool
+	a                      *auth.Auth
+	credits                int64
+	capacitySize           int64
+	capacityRemain         int64
+	capacityUsed           int64
+	cycleCapacitySize      int64
+	cycleCapacityRemain    int64
+	cycleCapacityUsed      int64
+	creditUpdatedAt        time.Time
+	successCount           int64     // 累计成功
+	errTotal               int64     // 累计错误（供成功率权重 successRate = successCount/(successCount+errTotal)，不清零）
+	lastErr                time.Time // 最近一次错误时间
+	lastSuccess            time.Time // 最近一次成功时间
+	coolKind               CoolKind
+	until                  time.Time // 冷却截止（即时冷却：CoolSoft / CoolRateLimit / CoolHard）
+	disabled               bool
+	reason                 string
+	modelCooldowns         map[string]modelCooldown
+	lastUsed               time.Time // 最近被选中时刻（防并发撞号）
+	firstAdmissionDeferred bool      // 已将一次首绑让给同在途档的高余额账号
 
 	// breakerUntil / fails / retryCount 为熔断器运行态（不持久化）。
 	// fails 是唯一的"连续失败"计数器：任何错误喂入，达到 breakerThreshold 触发熔断（指数退避），
@@ -346,11 +347,12 @@ type snapshot struct {
 
 // Pool 账号池。
 type Pool struct {
-	displayReads displayReads
-	mu           poolMutex
-	byUID        map[string]*entry
-	stateFp      string
-	lastPickAt   time.Time // monotonic tie-breaker for coarse system clocks
+	displayReads          displayReads
+	mu                    poolMutex
+	byUID                 map[string]*entry
+	stateFp               string
+	lastPickAt            time.Time // monotonic tie-breaker for coarse system clocks
+	lastFirstAdmissionUID string
 
 	// 落盘脏标记（双模式）：
 	//   - 文件模式（persister == nil）：dirty（任意变更）触发全量重写 state.json。
@@ -918,6 +920,9 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 	for uid := range p.byUID {
 		if !seen[uid] && !p.byUID[uid].deleting {
 			delete(p.byUID, uid)
+			if p.lastFirstAdmissionUID == uid {
+				p.lastFirstAdmissionUID = ""
+			}
 			p.forgetRouteLocked(uid)
 			p.markDirtyDeleteLocked(uid)
 			changed = true
@@ -1475,6 +1480,9 @@ func (p *Pool) Remove(uid string) (removed, busy bool) {
 		return false, true
 	}
 	delete(p.byUID, uid)
+	if p.lastFirstAdmissionUID == uid {
+		p.lastFirstAdmissionUID = ""
+	}
 	p.forgetRouteLocked(uid)
 	p.dirty.Store(true)
 	p.markDirtyDeleteLocked(uid) // DB 模式：删行
@@ -1967,6 +1975,7 @@ func saveModelCooldowns(cooldowns map[string]modelCooldown) map[string]modelCool
 // applySnapshotLocked 用 Redis 快照覆盖内存状态（已在择新判定后采用）。调用方必须已持有 p.mu。
 func (p *Pool) applySnapshotLocked(s snapshot) {
 	p.byUID = map[string]*entry{}
+	p.lastFirstAdmissionUID = ""
 	p.applyAccountsLocked(s.Accounts)
 }
 

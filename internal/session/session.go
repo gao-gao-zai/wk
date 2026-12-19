@@ -10,6 +10,7 @@
 package session
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -241,9 +242,14 @@ func (r *Router) ResolveLeaseWithCandidates(raw string, allow map[string]bool, p
 		out, ok, _ := r.ResolveLeaseWithCandidatesChecked(raw, allow, preferred, healthyUIDs, availableUIDs)
 		return out, ok
 	}
+	out, ok, _ := r.resolveLeaseWithCandidates(context.Background(), raw, "", allow, preferred, healthyUIDs, availableUIDs, false)
+	return out, ok
+}
+
+func (r *Router) resolveLeaseWithCandidates(ctx context.Context, raw, legacy string, allow map[string]bool, preferred string, healthyUIDs, availableUIDs []string, pinned bool) (Lease, bool, error) {
 	key := r.normalizeKey(raw)
 	if key == "" {
-		return Lease{}, false
+		return Lease{}, false, nil
 	}
 	healthy := map[string]bool{}
 	for _, uid := range healthyUIDs {
@@ -251,19 +257,34 @@ func (r *Router) ResolveLeaseWithCandidates(raw string, allow map[string]bool, p
 			healthy[uid] = true
 		}
 	}
-	now := time.Now()
-	r.mu.Lock()
+	if err := r.lockContext(ctx); err != nil {
+		return Lease{}, false, err
+	}
 	defer r.mu.Unlock()
-	if e, ok := r.entries[key]; ok && !expired(e, now, r.cfg.TTL) && healthy[e.Value] {
+	if err := ctx.Err(); err != nil {
+		return Lease{}, false, err
+	}
+	now := time.Now()
+	e, exists := r.entries[key]
+	live := exists && !expired(e, now, r.cfg.TTL)
+	if live && healthy[e.Value] {
 		r.BindingStore.touchCurrentLocked(key, e.Version, now)
 		r.cfg.Store.SetBind(key, e.Value, r.cfg.TTL)
-		return Lease{e.Value, e.Version, key}, true
+		return Lease{e.Value, e.Version, key}, true, nil
 	}
 	if len(healthy) == 0 {
-		return Lease{}, false
+		return Lease{}, false, nil
 	}
 	uid := preferred
+	if legacy != "" && (!live || e.Value == "") {
+		if prior, ok := r.entries[r.normalizeKey(legacy)]; ok && !expired(prior, now, r.cfg.TTL) && healthy[prior.Value] {
+			uid = prior.Value
+		}
+	}
 	if !healthy[uid] {
+		if pinned {
+			return Lease{}, false, nil
+		}
 		uids := make([]string, 0, len(healthy))
 		for _, u := range availableUIDs {
 			if healthy[u] {
@@ -293,9 +314,12 @@ func (r *Router) ResolveLeaseWithCandidates(raw string, allow map[string]bool, p
 		}
 		uid = uids[hashIndex(key, len(uids))]
 	}
+	if err := ctx.Err(); err != nil {
+		return Lease{}, false, err
+	}
 	r.evictLocked(key, now)
-	e := r.assignLocked(key, uid, now)
-	return Lease{e.Value, e.Version, key}, true
+	e = r.assignLocked(key, uid, now)
+	return Lease{e.Value, e.Version, key}, true, nil
 }
 
 func (r *Router) assignLocked(key, uid string, now time.Time) entry {

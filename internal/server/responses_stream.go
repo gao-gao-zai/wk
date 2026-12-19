@@ -9,12 +9,14 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 	"workbuddy2api/internal/upstream"
 )
 
 type responsesStreamWriter struct {
 	header          http.Header
 	dst             http.ResponseWriter
+	workBuddy       *workBuddyOutput
 	buf             bytes.Buffer
 	started         bool
 	passthrough     bool
@@ -46,11 +48,13 @@ type responsesStreamWriter struct {
 }
 
 type responseStreamCall struct {
-	index int
-	id    string
-	name  strings.Builder
-	args  strings.Builder
-	added bool
+	index            int
+	id               string
+	name             strings.Builder
+	args             strings.Builder
+	added            bool
+	observedAt       time.Duration
+	badObservedIndex bool
 }
 
 func (w *responsesStreamWriter) Header() http.Header { return w.header }
@@ -112,6 +116,9 @@ func (w *responsesStreamWriter) WriteChatEvent(event upstream.ChatEvent) error {
 		return nil
 	}
 	if event.Kind == upstream.ChatEnd {
+		if w.workBuddy != nil {
+			w.workBuddy.noteChatEnd(event.Synthesized)
+		}
 		return w.complete()
 	}
 	chunk := event.Frame
@@ -166,6 +173,7 @@ func (w *responsesStreamWriter) writeChoice(choice map[string]any) error {
 		}
 	}
 	if finish, _ := choice["finish_reason"].(string); finish != "" {
+		w.workBuddy.noteChatFinish(finish)
 		w.finish = finish
 		return w.flushPendingOutput()
 	}
@@ -186,6 +194,10 @@ func (w *responsesStreamWriter) writeToolCall(call map[string]any) error {
 		// declares the name once, so wait for the choice to finish. Queue
 		// one start per item and keep its buffered data in the item itself.
 		w.pendingOutput = append(w.pendingOutput, func() error { return w.startToolOutput(index, state) })
+	}
+	if w.workBuddy != nil {
+		_, valid := workBuddyToolIndex(call["index"])
+		state.badObservedIndex = state.badObservedIndex || !valid
 	}
 	fn, _ := call["function"].(map[string]any)
 	id, _ := call["id"].(string)
@@ -213,7 +225,11 @@ func (w *responsesStreamWriter) startToolOutput(index int, state *responseStream
 		state.id = fmt.Sprintf("call-%s-%d", w.id, index)
 	}
 	state.added = true
-	if err := w.emit("response.output_item.added", map[string]any{"type": "response.output_item.added", "response_id": w.id, "output_index": state.index, "item": map[string]any{"id": state.id, "type": "function_call", "status": "in_progress", "call_id": state.id, "name": state.name.String(), "arguments": ""}}); err != nil {
+	var event workBuddyOutputEvent
+	if w.workBuddy != nil && !state.badObservedIndex && workBuddyToolID(state.id) && workBuddyToolName(state.name.String()) {
+		event.toolAt = &state.observedAt
+	}
+	if err := w.emitObserved("response.output_item.added", map[string]any{"type": "response.output_item.added", "response_id": w.id, "output_index": state.index, "item": map[string]any{"id": state.id, "type": "function_call", "status": "in_progress", "call_id": state.id, "name": state.name.String(), "arguments": ""}}, event); err != nil {
 		return err
 	}
 	if state.args.Len() > 0 {
@@ -229,16 +245,10 @@ func (w *responsesStreamWriter) emitToolArgumentsDelta(state *responseStreamCall
 func (w *responsesStreamWriter) fail(rawErr any) error {
 	w.completed = true
 	w.pendingOutput = nil
-	if err := w.emit("response.failed", map[string]any{"type": "response.failed", "response": map[string]any{"id": w.id, "object": "response", "status": "failed", "error": rawErr}}); err != nil {
+	if err := w.emitObserved("response.failed", map[string]any{"type": "response.failed", "response": map[string]any{"id": w.id, "object": "response", "status": "failed", "error": rawErr}}, workBuddyOutputEvent{terminal: "failed"}); err != nil {
 		return err
 	}
-	if _, err := io.WriteString(w.dst, "data: [DONE]\n\n"); err != nil {
-		return err
-	}
-	if f, ok := w.dst.(http.Flusher); ok {
-		f.Flush()
-	}
-	return nil
+	return w.emitDone()
 }
 
 func (w *responsesStreamWriter) failToolOutput(message string) error {
@@ -379,20 +389,41 @@ func (w *responsesStreamWriter) complete() error {
 	if status == "incomplete" {
 		event = "response.incomplete"
 	}
-	if err := w.emit(event, map[string]any{"type": event, "response": response}); err != nil {
+	if err := w.emitObserved(event, map[string]any{"type": event, "response": response}, workBuddyOutputEvent{terminal: status}); err != nil {
 		return err
 	}
 	// A number of OpenAI-compatible clients, including DSH, require the
 	// terminal Chat Completions sentinel even when the payload uses Responses
 	// lifecycle events. Keep both protocols well formed.
-	if _, err := io.WriteString(w.dst, "data: [DONE]\n\n"); err != nil {
+	if err := w.emitDone(); err != nil {
 		return err
 	}
-	if f, ok := w.dst.(http.Flusher); ok {
-		f.Flush()
-	}
+	w.confirmObservedTools()
 	w.terminalWritten = true
 	return nil
+}
+
+func (w *responsesStreamWriter) confirmObservedTools() {
+	if w.workBuddy == nil || len(w.calls) == 0 {
+		return
+	}
+	if len(w.calls) > workBuddyObservedTools {
+		w.workBuddy.badTools = true
+		return
+	}
+	bytesLeft := workBuddyToolArgLimit
+	seen := make(map[string]bool, len(w.calls))
+	for _, call := range w.calls {
+		if call.observedAt == 0 || seen[call.id] || call.args.Len() > bytesLeft || !workBuddyToolArgs(call.args.String()) {
+			w.workBuddy.badTools = true
+			return
+		}
+		seen[call.id] = true
+		bytesLeft -= call.args.Len()
+	}
+	for _, call := range w.calls {
+		w.workBuddy.confirmTool(call.observedAt)
+	}
 }
 
 func (w *responsesStreamWriter) startTextOutput() error {
@@ -428,7 +459,11 @@ func (w *responsesStreamWriter) emitTextStart() error {
 }
 
 func (w *responsesStreamWriter) emitTextDelta(text string) error {
-	return w.emit("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "response_id": w.id, "item_id": w.id + "-item", "output_index": w.textIndex, "content_index": 0, "delta": text})
+	var event workBuddyOutputEvent
+	if w.workBuddy.awaitingFirst() && strings.TrimSpace(text) != "" {
+		event.kind = "text"
+	}
+	return w.emitObserved("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "response_id": w.id, "item_id": w.id + "-item", "output_index": w.textIndex, "content_index": 0, "delta": text}, event)
 }
 
 // reasoningItemID 思考 item 的 id。按 Responses API 的惯例（rs_ 前缀）与
@@ -463,10 +498,18 @@ func (w *responsesStreamWriter) emitReasoningStart() error {
 }
 
 func (w *responsesStreamWriter) emitReasoningDelta(text string) error {
-	return w.emit("response.reasoning_text.delta", map[string]any{"type": "response.reasoning_text.delta", "response_id": w.id, "item_id": w.reasoningItemID(), "output_index": w.reasoningIndex, "content_index": 0, "delta": text})
+	var event workBuddyOutputEvent
+	if w.workBuddy.awaitingFirst() && strings.TrimSpace(text) != "" {
+		event.kind = "reasoning"
+	}
+	return w.emitObserved("response.reasoning_text.delta", map[string]any{"type": "response.reasoning_text.delta", "response_id": w.id, "item_id": w.reasoningItemID(), "output_index": w.reasoningIndex, "content_index": 0, "delta": text}, event)
 }
 
 func (w *responsesStreamWriter) emit(event string, v map[string]any) error {
+	return w.emitObserved(event, v, workBuddyOutputEvent{})
+}
+
+func (w *responsesStreamWriter) emitObserved(event string, v map[string]any, observed workBuddyOutputEvent) error {
 	raw, _ := json.Marshal(v)
 	if !w.started {
 		upstream.CopyResponseIDHeaders(w.dst.Header(), w.header)
@@ -476,11 +519,22 @@ func (w *responsesStreamWriter) emit(event string, v map[string]any) error {
 		w.dst.WriteHeader(http.StatusOK)
 		w.started = true
 	}
-	if _, err := fmt.Fprintf(w.dst, "event: %s\ndata: %s\n\n", event, raw); err != nil {
-		return err
-	}
-	if f, ok := w.dst.(http.Flusher); ok {
+	n, err := fmt.Fprintf(w.dst, "event: %s\ndata: %s\n\n", event, raw)
+	if w.workBuddy != nil {
+		w.workBuddy.afterEvent(w.dst, observed, n, len("event: \ndata: \n\n")+len(event)+len(raw), err)
+	} else if f, ok := w.dst.(http.Flusher); ok && err == nil {
 		f.Flush()
 	}
-	return nil
+	return err
+}
+
+func (w *responsesStreamWriter) emitDone() error {
+	const done = "data: [DONE]\n\n"
+	n, err := io.WriteString(w.dst, done)
+	if w.workBuddy != nil {
+		w.workBuddy.afterEvent(w.dst, workBuddyOutputEvent{}, n, len(done), err)
+	} else if f, ok := w.dst.(http.Flusher); ok && err == nil {
+		f.Flush()
+	}
+	return err
 }

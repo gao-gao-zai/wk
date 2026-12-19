@@ -353,18 +353,23 @@ func (o ChatOutput) Stream(w http.ResponseWriter, r io.Reader, passthrough bool)
 	h.Set("X-Accel-Buffering", "no")
 	fl, _ := w.(http.Flusher)
 	sink, structured := w.(ChatEventSink)
+	wire, _ := w.(ChatWireObserver)
 	deliver := func(event ChatEvent) error {
 		if structured {
 			return sink.WriteChatEvent(event)
 		}
-		if event.Kind == ChatEnd {
-			return writeRawPayload(w, "[DONE]", fl)
+		payload := "[DONE]"
+		if event.Kind != ChatEnd {
+			raw, err := json.Marshal(event.Frame)
+			if err != nil {
+				return err
+			}
+			payload = string(raw)
 		}
-		raw, err := json.Marshal(event.Frame)
-		if err != nil {
-			return err
+		if wire != nil {
+			wire.ObserveChatWireEvent(event)
 		}
-		return writeRawPayload(w, string(raw), fl)
+		return writeRawPayload(w, payload, fl)
 	}
 	failure := func(code, message string) error {
 		e := map[string]any{"type": "upstream_error", "message": message}

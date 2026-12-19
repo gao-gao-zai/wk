@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -189,11 +190,32 @@ func (p *Pool) DispatchAllowed(a *auth.Auth, model string) bool {
 	}
 	var allowed bool
 	p.readCurrent(func() {
-		e := p.byUID[a.UID]
-		now := time.Now()
-		allowed = e != nil && e.a == a && !e.disabled && e.policyBlock(model) == "" && !e.authRecovering && !now.Before(e.authUntil) && !e.modelCooldownActive(model, now) && !(now.Before(e.until) && (e.coolKind == CoolHard || e.coolKind == CoolRateLimit))
+		allowed = p.dispatchAllowedLocked(a, a.UID, model)
 	})
 	return allowed && p.SharedError() == nil
+}
+
+// DispatchAllowedContext bounds the final account validity check without
+// applying that admission budget to the inference response stream.
+func (p *Pool) DispatchAllowedContext(ctx context.Context, a *auth.Auth, model string) (bool, error) {
+	if a == nil {
+		return false, ctx.Err()
+	}
+	uid := a.Snapshot().UID
+	var allowed bool
+	if err := p.readCurrentContext(ctx, func() { allowed = p.dispatchAllowedLocked(a, uid, model) }); err != nil {
+		return false, err
+	}
+	if err := p.SharedError(); err != nil {
+		return false, err
+	}
+	return allowed, nil
+}
+
+func (p *Pool) dispatchAllowedLocked(a *auth.Auth, uid, model string) bool {
+	e := p.byUID[uid]
+	now := time.Now()
+	return e != nil && e.a == a && !e.disabled && e.policyBlock(model) == "" && !e.authRecovering && !now.Before(e.authUntil) && !e.modelCooldownActive(model, now) && !(now.Before(e.until) && (e.coolKind == CoolHard || e.coolKind == CoolRateLimit))
 }
 
 func (p *Pool) CompleteGroups(uid string, expected []string) bool {

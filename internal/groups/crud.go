@@ -329,6 +329,10 @@ func (s *Store) AccountsInGroup(group string) map[string]bool {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.accountsInGroupLocked(group)
+}
+
+func (s *Store) accountsInGroupLocked(group string) map[string]bool {
 	out := map[string]bool{}
 	for uid, gs := range s.accountOf {
 		for _, g := range gs {
@@ -567,6 +571,10 @@ func (s *Store) LookupKey(key string) (Key, error) {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.lookupKeyLocked(key)
+}
+
+func (s *Store) lookupKeyLocked(key string) (Key, error) {
 	for _, k := range s.keys {
 		if k.Key == key {
 			if k.Group != "" && !s.hasGroupLocked(k.Group) {

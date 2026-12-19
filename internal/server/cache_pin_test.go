@@ -18,11 +18,15 @@ import (
 )
 
 func pinnedRouteFixture(t *testing.T, p *pool.Pool, a, b int) *chatRoute {
+	return pinnedRouteWithBudget(t, p, a, b, 220*time.Millisecond, 220*time.Millisecond)
+}
+
+func pinnedRouteWithBudget(t *testing.T, p *pool.Pool, a, b int, ordinary, pinned time.Duration) *chatRoute {
 	t.Helper()
 	const model = "deepseek-v4.1-flash"
 	sess := routingSession(p)
 	h := newTestHandler(t, Config{Pool: p, Session: sess, CacheRouting: cacheroute.Config{
-		WaitTimeout: 220 * time.Millisecond, MaxCacheLoss: .1, MaxCandidates: 1, MaxPending: 1,
+		WaitTimeout: ordinary, PinnedWaitTimeout: pinned, MaxCacheLoss: .1, MaxCandidates: 1, MaxPending: 1,
 		InitialPrefillTPS: 1e6, // Even a cold move could fit the budget without a hard pin.
 	}})
 	req := httptest.NewRequest("POST", "/v1/chat/completions", nil)
@@ -43,6 +47,7 @@ func TestCachePinBoundaryAndFallback(t *testing.T) {
 		a, b int
 		want string
 	}{
+		{"below boundary allows a warm switch", 24399, 24399, "B"},
 		{"exact boundary allows a warm switch", 24400, 24400, "B"},
 		{"busy primary outside shortlist", 24401, 24000, ""},
 		{"no cold fallback", 32000, 0, ""},
@@ -130,7 +135,7 @@ func TestCachePinHTTP(t *testing.T) {
 				}
 				return 200, strings.ReplaceAll(routingSSE, "10000", "32000"), true
 			})
-			h := newTestHandler(t, Config{Pool: p, Session: sess, Upstream: up, CacheRouting: cacheroute.Config{WaitTimeout: 40 * time.Millisecond}})
+			h := newTestHandler(t, Config{Pool: p, Session: sess, Upstream: up, CacheRouting: cacheroute.Config{WaitTimeout: 40 * time.Millisecond, PinnedWaitTimeout: 40 * time.Millisecond}})
 			send := func() *httptest.ResponseRecorder {
 				rec := httptest.NewRecorder()
 				h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(routingBody)))

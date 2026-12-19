@@ -19,7 +19,7 @@ func TestFirstRouteOrder(t *testing.T) {
 	p.serviceTimes["A"], p.serviceTimes["B"], p.serviceTimes["C"] = time.Second, 12*time.Second, 30*time.Second
 	want := func(uid string) {
 		t.Helper()
-		if got := p.firstRouteLocked("m", r, nil, now); got != uid {
+		if got, _ := p.firstRouteLocked("m", r, nil, now); got != uid {
 			t.Fatalf("got %q, want %q", got, uid)
 		}
 	}

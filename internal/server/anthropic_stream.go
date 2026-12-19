@@ -17,14 +17,16 @@ import (
 // Tool arguments are buffered per upstream index until completion. This keeps
 // interleaved parallel calls separate and emits valid Anthropic block lifetimes.
 type anthropicCall struct {
-	id         string
-	name, args strings.Builder
+	id               string
+	name, args       strings.Builder
+	badObservedIndex bool
 }
 
 type anthropicStream struct {
 	mu                              sync.Mutex
 	heartbeatErr                    error
 	dst                             http.ResponseWriter
+	workBuddy                       *workBuddyOutput
 	header                          http.Header
 	status                          int
 	buf                             bytes.Buffer
@@ -58,13 +60,19 @@ func (s *anthropicStream) flush() {
 }
 
 func (s *anthropicStream) emit(typ string, value map[string]any) error {
+	return s.emitObserved(typ, value, workBuddyOutputEvent{})
+}
+
+func (s *anthropicStream) emitObserved(typ string, value map[string]any, event workBuddyOutputEvent) error {
 	value["type"] = typ
 	b, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(s.dst, "event: %s\ndata: %s\n\n", typ, b)
-	if err == nil {
+	n, err := fmt.Fprintf(s.dst, "event: %s\ndata: %s\n\n", typ, b)
+	if s.workBuddy != nil && s.started {
+		s.workBuddy.afterEvent(s.dst, event, n, len("event: \ndata: \n\n")+len(typ)+len(b), err)
+	} else if err == nil {
 		s.flush()
 	}
 	if err != nil {
@@ -142,6 +150,9 @@ func (s *anthropicStream) WriteChatEvent(event upstream.ChatEvent) error {
 
 func (s *anthropicStream) writeChatEvent(event upstream.ChatEvent) error {
 	if event.Kind == upstream.ChatEnd {
+		if s.workBuddy != nil {
+			s.workBuddy.noteChatEnd(event.Synthesized)
+		}
 		s.done = true
 		return nil
 	}
@@ -160,7 +171,7 @@ func (s *anthropicStream) writeChatEvent(event upstream.ChatEvent) error {
 				msg = v
 			}
 		}
-		if err := s.emit("error", map[string]any{"error": map[string]any{"type": "api_error", "message": msg}}); err != nil {
+		if err := s.emitError(msg); err != nil {
 			return err
 		}
 		return nil
@@ -183,6 +194,7 @@ func (s *anthropicStream) writeChatEvent(event upstream.ChatEvent) error {
 	}
 	c, _ := choices[0].(map[string]any)
 	if f, ok := c["finish_reason"].(string); ok && f != "" {
+		s.workBuddy.noteChatFinish(f)
 		s.reason = f
 	}
 	d, _ := c["delta"].(map[string]any)
@@ -193,7 +205,11 @@ func (s *anthropicStream) writeChatEvent(event upstream.ChatEvent) error {
 				return err
 			}
 		}
-		if err := s.emit("content_block_delta", map[string]any{"index": s.index, "delta": map[string]any{"type": "text_delta", "text": text}}); err != nil {
+		var observed workBuddyOutputEvent
+		if s.workBuddy.awaitingFirst() && strings.TrimSpace(text) != "" {
+			observed.kind = "text"
+		}
+		if err := s.emitObserved("content_block_delta", map[string]any{"index": s.index, "delta": map[string]any{"type": "text_delta", "text": text}}, observed); err != nil {
 			return err
 		}
 	}
@@ -208,6 +224,10 @@ func (s *anthropicStream) writeChatEvent(event upstream.ChatEvent) error {
 			if c == nil {
 				c = &anthropicCall{}
 				s.calls[idx] = c
+			}
+			if s.workBuddy != nil {
+				_, valid := workBuddyToolIndex(call["index"])
+				c.badObservedIndex = c.badObservedIndex || !valid
 			}
 			if id, ok := call["id"].(string); ok && id != "" {
 				c.id = id
@@ -245,7 +265,7 @@ func (s *anthropicStream) finish() bool {
 		if !s.started {
 			anthropicError(s.dst, 502, "api_error", "upstream stream interrupted")
 		} else {
-			_ = s.emit("error", map[string]any{"error": map[string]any{"type": "api_error", "message": "upstream stream interrupted"}})
+			_ = s.emitError("upstream stream interrupted")
 		}
 		return false
 	}
@@ -261,7 +281,7 @@ func (s *anthropicStream) finish() bool {
 	stopReason, err := anthropicStop(s.reason, len(s.calls) > 0)
 	if err != nil {
 		s.failed = true
-		_ = s.emit("error", map[string]any{"error": map[string]any{"type": "api_error", "message": err.Error()}})
+		_ = s.emitError(err.Error())
 		return false
 	}
 	keys := make([]int, 0, len(s.calls))
@@ -276,13 +296,18 @@ func (s *anthropicStream) finish() bool {
 		c.id, err = ids.validate(c.id, c.name.String(), c.args.String())
 		if err != nil {
 			s.failed = true
-			_ = s.emit("error", map[string]any{"error": map[string]any{"type": "api_error", "message": "invalid upstream tool call"}})
+			_ = s.emitError("invalid upstream tool call")
 			return false
 		}
 	}
 	for _, k := range keys {
 		c := s.calls[k]
-		if s.emit("content_block_start", map[string]any{"index": s.index, "content_block": map[string]any{"type": "tool_use", "id": c.id, "name": c.name.String(), "input": map[string]any{}}}) != nil {
+		var event workBuddyOutputEvent
+		var observedAt time.Duration
+		if s.workBuddy != nil && !c.badObservedIndex && workBuddyToolID(c.id) && workBuddyToolName(c.name.String()) {
+			event.toolAt = &observedAt
+		}
+		if s.emitObserved("content_block_start", map[string]any{"index": s.index, "content_block": map[string]any{"type": "tool_use", "id": c.id, "name": c.name.String(), "input": map[string]any{}}}, event) != nil {
 			return false
 		}
 		if s.emit("content_block_delta", map[string]any{"index": s.index, "delta": map[string]any{"type": "input_json_delta", "partial_json": c.args.String()}}) != nil {
@@ -291,12 +316,24 @@ func (s *anthropicStream) finish() bool {
 		if s.emit("content_block_stop", map[string]any{"index": s.index}) != nil {
 			return false
 		}
+		if s.workBuddy != nil {
+			s.workBuddy.badTools = s.workBuddy.badTools || observedAt == 0
+			s.workBuddy.confirmTool(observedAt)
+		}
 		s.index++
 	}
 	if s.emit("message_delta", map[string]any{"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil}, "usage": anthropicUsage(s.usage)}) != nil {
 		return false
 	}
-	return s.emit("message_stop", map[string]any{}) == nil
+	terminal := "completed"
+	if stopReason == "max_tokens" {
+		terminal = "incomplete"
+	}
+	return s.emitObserved("message_stop", map[string]any{}, workBuddyOutputEvent{terminal: terminal}) == nil
+}
+
+func (s *anthropicStream) emitError(msg string) error {
+	return s.emitObserved("error", map[string]any{"error": map[string]any{"type": "api_error", "message": msg}}, workBuddyOutputEvent{terminal: "failed"})
 }
 
 // Ping while reasoning or buffered tool arguments produce no visible blocks.

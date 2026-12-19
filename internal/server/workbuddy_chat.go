@@ -1,12 +1,14 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log"
 	"net/http"
 	"time"
 	"workbuddy2api/internal/accountpolicy"
+	"workbuddy2api/internal/cacheroute"
 	"workbuddy2api/internal/inference"
 	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/promptguard"
@@ -33,7 +35,16 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 	if h.cfg.Pool != nil {
 		st.chargeChecked = h.cfg.Pool.RecordChargeChecked
 	}
-	defer st.done()
+	var route *chatRoute
+	defer func() {
+		if route != nil {
+			st.queueWait = route.wait
+		}
+		st.done()
+		if route != nil {
+			route.log(st)
+		}
+	}()
 	defer captureChatStat(r.Context(), st)
 	defer finishPlaygroundStat(r, st)
 	captureNormalized(r.Context(), body)
@@ -41,6 +52,8 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 	// Use the same canonical ID for model-level routing/cooldowns so a limit
 	// learned from kimi-k3-1 also applies to the upstream kimi-k3 request.
 	routeModel := upstream.NormalizeModelID(st.model)
+	output := observeWorkBuddyOutput(r, stream, routeModel)
+	output.bindStat(st)
 
 	tried := map[string]bool{}
 	var lastErr error
@@ -80,24 +93,45 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 		setRequestError(st, "invalid_request", err.Error())
 		return
 	}
-	scopeAllow := h.allowSet(scopeFromRequest(r))
-	dispatchAllow, riskDelay, riskCode := h.workBuddyDispatchAllow(scopeAllow)
-	if riskDelay > 0 {
-		writeChatRiskHold(w, st, riskDelay, riskCode)
+	routingStarted := time.Now()
+	var scopeAllow map[string]bool
+	var riskDelay time.Duration
+	var riskCode string
+	readScope := func(ctx context.Context) (map[string]bool, error) {
+		latest, err := h.workBuddyScopeContext(ctx, r)
+		if err != nil {
+			return nil, err
+		}
+		scopeAllow = latest
+		var allow map[string]bool
+		allow, riskDelay, riskCode, err = h.workBuddyDispatchAllow(ctx, latest)
+		if err != nil {
+			return nil, err
+		}
+		if riskDelay > 0 {
+			return nil, errRiskHold
+		}
+		return allow, ctx.Err()
+	}
+	initialCtx, cancelInitial := context.WithDeadline(r.Context(), routingStarted.Add(cacheroute.MaxPinnedWait))
+	dispatchAllow, scopeErr := readScope(initialCtx)
+	cancelInitial()
+	if scopeErr != nil {
+		if errors.Is(scopeErr, errRiskHold) {
+			writeChatRiskHold(w, st, riskDelay, riskCode)
+		} else {
+			route = &chatRoute{started: routingStarted, h: h, source: resolved.Identity.Source, model: routeModel, reason: "scope_unavailable", primaryEstimate: -1}
+			route.rejectAdmission(w, r, st, scopeErr)
+		}
 		return
 	}
-	routingStarted := time.Now()
-	route := h.beginResolvedChatRoute(r, resolved.Identity, routeModel, bodyDoc, dispatchAllow)
+	route = h.beginChatRouteAt(routingStarted, r, resolved.Identity, routeModel, bodyDoc, dispatchAllow)
 	st.workBuddyTiming.addRouting(routingStarted, time.Now())
 	route.recheck = func() (map[string]bool, error) {
-		latest, ok := h.workBuddyScope(r)
-		if !ok {
-			return nil, pool.ErrRouteScopeRevoked
-		}
-		allowed, _, _ := h.workBuddyDispatchAllow(latest)
-		return allowed, nil
+		ctx, cancel := route.beforeSend(r.Context())
+		defer cancel()
+		return readScope(ctx)
 	}
-	defer route.log(st)
 
 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
 	var heldUID string
@@ -150,28 +184,15 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			}
 			break
 		}
-		var allowed bool
-		scopeAllow, allowed = h.workBuddyScope(r)
-		if !allowed {
-			rejectScope(w, st)
-			return
-		}
-		dispatchAllow, riskDelay, riskCode = h.workBuddyDispatchAllow(scopeAllow)
-		if riskDelay > 0 {
-			writeChatRiskHold(w, st, riskDelay, riskCode)
-			return
-		}
 		routingStarted = time.Now()
 		acct, routeErr := route.acquire(r.Context(), tried, dispatchAllow)
 		st.workBuddyTiming.addRouting(routingStarted, time.Now())
 		if routeErr != nil {
-			if errors.Is(routeErr, pool.ErrRouteScopeRevoked) {
-				rejectScope(w, st)
-				return
+			if errors.Is(routeErr, errRiskHold) {
+				writeChatRiskHold(w, st, riskDelay, riskCode)
+			} else {
+				route.rejectAdmission(w, r, st, routeErr)
 			}
-			writeOpenAIError(w, http.StatusRequestTimeout, "request_cancelled", routeErr.Error())
-			st.status = http.StatusRequestTimeout
-			setRequestError(st, "request_cancelled", routeErr.Error())
 			return
 		}
 		if acct == nil {
@@ -179,11 +200,20 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			break
 		}
 		heldUID, heldAttempt, unknownCharge, knownCharge, chargeAmount = acct.UID, attempt, false, false, 0
-		if scopeFromRequest(r).kind == "playground" && !h.allowSet(scopeFromRequest(r))[acct.UID] {
-			finishHeld()
-			writeOpenAIError(w, http.StatusConflict, "account_scope_changed", "selected account scope changed; reload options and retry")
-			st.status = http.StatusConflict
-			return
+		if scopeFromRequest(r).kind == "playground" {
+			ctx, cancel := route.beforeSend(r.Context())
+			selected, err := h.workBuddyScopeContext(ctx, r)
+			cancel()
+			if err != nil {
+				route.rejectAdmission(w, r, st, err)
+				return
+			}
+			if !selected[acct.UID] {
+				finishHeld()
+				writeOpenAIError(w, http.StatusConflict, "account_scope_changed", "selected account scope changed; reload options and retry")
+				st.status = http.StatusConflict
+				return
+			}
 		}
 		st.uid = acct.UID
 		st.region = acct.Region()
@@ -197,12 +227,18 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 				return
 			}
 
-			if !h.canDispatchWorkBuddy(r, acct, routeModel) {
-				rejectScope(w, st)
+			if err := route.authorize(r, acct); err != nil {
+				route.rejectAdmission(w, r, st, err)
 				return
 			}
 			beforeRefresh := acct.Snapshot()
-			if err := h.cfg.Upstream.RefreshTokenContext(r.Context(), acct); err != nil {
+			refreshCtx, cancelRefresh := route.beforeSend(r.Context())
+			if route.pinnedUID != "" {
+				refreshCtx = upstream.WithChatProxyDeadline(refreshCtx, route.pinDeadline())
+			}
+			persisted, err := h.cfg.Upstream.RefreshForDispatch(refreshCtx, acct)
+			cancelRefresh()
+			if err != nil {
 				// Client cancellation is not an account failure. Return before
 				// applying refresh penalties or attempting another account; the
 				// request's deferred release returns its in-flight lease.
@@ -211,6 +247,11 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 					st.status = http.StatusRequestTimeout
 					setRequestError(st, "request_cancelled", ctxErr.Error())
 					return
+				}
+				if route.pinExpired() {
+					attempt.Complete(accountpolicy.NotSent, false)
+					finishHeld()
+					break
 				}
 				lastErr = err
 				var ue *upstream.Error
@@ -223,6 +264,9 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 					if id, ok := h.cfg.Pool.BeginAuthRecovery(acct, authRecoveryCooldown); ok {
 						h.cfg.Pool.FinishAuthRecovery(acct, id, "")
 					}
+				case errors.Is(err, upstream.ErrRefreshInterrupted):
+					// Another request owned a canceled shared refresh. This
+					// is not an account or credential failure.
 				case errors.Is(err, upstream.ErrNoProxyNode):
 					// 代理池没有可用节点：换号重试（别的 region 可能还有节点），
 					// 但不喂熔断——账号本身没问题，代理恢复后应立即可用。
@@ -233,9 +277,10 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 				fail()
 				continue
 			}
-			if err := acct.SaveAtomic(); err != nil {
-				// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
-				log.Printf("chat refresh uid=%s: save auth failed: %v", acct.UID, err)
+			if !persisted {
+				if err := acct.SaveAtomic(); err != nil {
+					log.Printf("chat refresh uid=%s: save auth failed: %v", acct.UID, err)
+				}
 			}
 		}
 
@@ -243,8 +288,8 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 		if h.workBuddyRiskBlocked(w, st, acct) {
 			return
 		}
-		if !h.canDispatchWorkBuddy(r, acct, routeModel) {
-			rejectScope(w, st)
+		if err := route.authorize(r, acct); err != nil {
+			route.rejectAdmission(w, r, st, err)
 			return
 		}
 		// 时长策略按请求类型分流：流式走 Stream（默认不限总时长 + 守空闲），
@@ -252,21 +297,26 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 		policy := h.cfg.Upstream.RequestPolicy(stream)
 		sent := time.Now()
 		st.workBuddyTiming.begin(sent)
-		attemptCtx := h.beginTrafficAttempt(r.Context(), st, acct.UID, acct.Nickname, sent)
+		attemptCtx := h.beginTrafficAttemptWithGroups(r.Context(), st, acct.UID, acct.Nickname, sent, route.accountGroups)
 		attemptCtx = captureAttemptContext(attemptCtx, acct.UID)
 		var rc io.ReadCloser
 		var status int
 		var respBody []byte
 		var upstreamHeaders http.Header
 		var admitted bool
-		attemptCtx = upstream.WithChatAdmission(attemptCtx, func() error {
-			if err := attempt.CheckAuthorization(func() error {
-				if !h.canDispatchWorkBuddy(r, acct, routeModel) {
-					return pool.ErrRouteScopeRevoked
-				}
-				return nil
-			}); err != nil {
-				return err
+		var gateErr error
+		if route.pinnedUID != "" {
+			attemptCtx = upstream.WithChatProxyDeadline(attemptCtx, route.pinDeadline())
+		}
+		attemptCtx = upstream.WithChatAdmission(attemptCtx, func(reqCtx context.Context) error {
+			gateErr = attempt.CheckAuthorization(func() error {
+				return route.authorize(r.WithContext(reqCtx), acct)
+			})
+			return gateErr
+		}, func() error {
+			if route.pinExpired() {
+				gateErr = errPinDeadline
+				return gateErr
 			}
 			st.workBuddyTiming.admit(time.Now())
 			admitted = true
@@ -279,6 +329,16 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			return err
 		})
 		st.workBuddyTiming.finishHTTP(time.Now(), status)
+		if terr != nil && !admitted && !st.execution.OutputStarted() && (gateErr != nil || route.pinExpired() || r.Context().Err() != nil) {
+			attempt.Complete(accountpolicy.NotSent, false)
+			finishHeld()
+			st.finishTrafficAttempt(traffic.Counters{Completed: 1, Failures: 1})
+			if gateErr == nil {
+				gateErr = errPinDeadline
+			}
+			route.rejectAdmission(w, r, st, gateErr)
+			return
+		}
 		if terr != nil && !admitted && (attempt.Sends() == 0 || errors.Is(terr, pool.ErrRouteScopeRevoked) || errors.Is(terr, inference.ErrReplayStopped) || r.Context().Err() != nil) {
 			if st.execution.OutputStarted() {
 				st.status = http.StatusBadGateway
@@ -457,6 +517,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 		if stream {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
 			st.status = http.StatusOK
+			w = output.chatWriter(w, passthrough)
 			stats := newChatStatsReaderSince(rc, st.start)
 			streamErr := upstream.NewChatOutput(bodyDoc, upstreamHeaderID).Stream(w, stats, passthrough)
 			st.rawTerminal = stats.rawOutcome()
@@ -488,6 +549,12 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			}
 			h.cfg.Pool.NoteSuccess(acct.UID)
 			route.success(st, sent, stats.CacheUsageKnown())
+			if h.cacheRouter != nil && st.streamSwitchOK && st.upstreamAttempts == 1 && route.wait == 0 {
+				uid := acct.UID
+				output.onSuccess(func(first time.Duration) {
+					h.cacheRouter.ObserveFirstOutput(uid, routeModel, first)
+				})
+			}
 			st.status = http.StatusOK
 			st.errorCode = ""
 			st.errorMessage = ""
@@ -546,10 +613,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 		}
 	}
 	if route.pinnedUID != "" && lastErr == nil {
-		const msg = "cache-bound account unavailable; no alternate account was used"
-		st.status = http.StatusServiceUnavailable
-		setRequestError(st, "cache_account_unavailable", msg)
-		writeOpenAIError(w, st.status, "cache_account_unavailable", msg)
+		route.rejectAdmission(w, r, st, errPinUnavailable)
 		return
 	}
 	msg := "all accounts unavailable (cooling/disabled)"

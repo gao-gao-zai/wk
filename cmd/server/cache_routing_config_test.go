@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 	"time"
@@ -11,7 +12,7 @@ func TestCacheRoutingDefaultsAndExplicitDisable(t *testing.T) {
 	if err := c.normalize(); err != nil {
 		t.Fatal(err)
 	}
-	if !c.CacheRouting.Enabled || c.CacheWaitTimeout != 5*time.Second || c.CacheRouting.MaxPendingTotal != 64 {
+	if !c.CacheRouting.Enabled || c.CacheWaitTimeout != 5*time.Second || c.CachePinnedWaitTimeout != 15*time.Second || c.CacheRouting.MaxPendingTotal != 64 {
 		t.Fatal("bad routing defaults")
 	}
 	if !c.CacheRouting.SessionProtection || !c.CacheRouting.FairQueue || c.ActiveLeaseMin != 5*time.Second || c.ActiveLeaseMax != 15*time.Second || c.QueueAging != 2*time.Second || c.CacheRouting.ReservedSlots != 1 || c.CacheRouting.MaxPendingPerSession != 4 {
@@ -31,6 +32,9 @@ func TestCacheRoutingDefaultsAndExplicitDisable(t *testing.T) {
 func TestCacheRoutingRejectsInvalidConfig(t *testing.T) {
 	for _, body := range []string{
 		`{"cache_routing":{"wait_timeout":"-1s"}}`,
+		`{"cache_routing":{"pinned_wait_timeout":"0s"}}`,
+		`{"cache_routing":{"pinned_wait_timeout":"15001ms"}}`,
+		`{"cache_routing":{"pinned_wait_timeout":"bad"}}`,
 		`{"cache_routing":{"prefix_ttl":"broken"}}`,
 		`{"cache_routing":{"max_pending_total":0}}`,
 		`{"cache_routing":{"max_candidates":17}}`,
@@ -51,5 +55,20 @@ func TestCacheRoutingRejectsInvalidConfig(t *testing.T) {
 		if c.normalize() == nil {
 			t.Fatalf("accepted %s", body)
 		}
+	}
+}
+
+func TestCacheRoutingPinBudgetKeepsLegacyDefaultJSON(t *testing.T) {
+	c := Default()
+	if err := c.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(c.CacheRouting)
+	if err != nil || bytes.Contains(raw, []byte("pinned_wait_timeout")) {
+		t.Fatal("implicit default changed the overlap configuration")
+	}
+	c.CacheRouting.PinnedWaitTimeout = "9s"
+	if err := c.normalize(); err != nil || c.CachePinnedWaitTimeout != 9*time.Second || c.CacheWaitTimeout != 5*time.Second {
+		t.Fatal("independent pin timeout", err)
 	}
 }

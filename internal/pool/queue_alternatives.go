@@ -13,6 +13,23 @@ import (
 type QueueAlternatives struct {
 	Comparable           []QueueCandidate
 	ComparableAt, ColdAt time.Time
+	Sample               *QueueSample
+}
+
+// QueueSample describes the most recent registration check under the pool
+// lock, including a full queue. It is never part of a shared ticket.
+type QueueSample struct {
+	UID                 string
+	CheckedAt, Deadline time.Time
+	Ahead, InFlight     int
+}
+
+func (s *QueueSample) record(ctx context.Context, uid string, ahead int, e *entry) {
+	if s == nil {
+		return
+	}
+	deadline, _ := ctx.Deadline()
+	*s = QueueSample{UID: uid, CheckedAt: time.Now(), Deadline: deadline, Ahead: ahead, InFlight: int(e.inFlight.Load())}
 }
 
 type QueueCandidate struct {
@@ -24,6 +41,9 @@ type QueueCandidate struct {
 // WaitAcquireShared. All candidates are revalidated under the same lock as
 // removal of the original ticket and acquisition of the actual slot.
 func (p *Pool) WaitForRoute(ctx context.Context, uid, model string, maxPending, maxTotal int, route RouteRequest, tried, allow map[string]bool, alternatives QueueAlternatives, recheck ...func() (map[string]bool, error)) (*auth.Auth, Lease, error) {
+	if route.NoAlternatives {
+		alternatives = QueueAlternatives{Sample: alternatives.Sample}
+	}
 	if p.SharedEnabled() {
 		return p.waitAcquireShared(ctx, uid, model, maxPending, maxTotal, route, tried, allow, sharedWaitStrategy{notices: true, fallback: time.Second, directIfReady: true, alternatives: alternatives}, recheck...)
 	}
@@ -49,7 +69,7 @@ func (q QueueAlternatives) wake(now time.Time, timer **time.Timer) <-chan time.T
 	return (*timer).C
 }
 
-// A borrow must not consume another account's reserved slot or jump its
+// A switch must not consume another account's reserved slot or jump its
 // waiters. Relatedness on the original account never transfers to a cold one.
 func (p *Pool) queuedRouteLocked(uid, model string, w *slotWaiter, tried, allow map[string]bool, q QueueAlternatives, now time.Time) (string, RouteRequest) {
 	route := w.route

@@ -280,7 +280,9 @@ type Client struct {
 
 	// DialProxy reqproxy 接入钩子（账号级统一路由，见 reqproxy_hook.go）。
 	// nil = 模块关闭，全部直连，行为与旧版逐字节一致。
-	DialProxy DialProxyFunc
+	DialProxy     DialProxyFunc
+	proxyWaitOnce sync.Once
+	proxyWaiters  chan struct{}
 
 	// GrowthRouteLease freezes a task-only proxy route. Server IPs identify the
 	// remote proxy server, never the local HTTP slot or a public egress probe.
@@ -458,7 +460,13 @@ func (c *Client) doJSON(req *http.Request, a *auth.Auth) (json.RawMessage, error
 			return data, err
 		}
 	}
-	cli, err := c.proxyClientFor(a)
+	// Refresh uses the same remaining admission budget as the model call.
+	// A maintenance request must not report its proxy as the chat's proxy.
+	proxyCtx := context.Background()
+	if _, ok := req.Context().Value(chatProxyDeadlineKey{}).(time.Time); ok {
+		proxyCtx = context.WithValue(req.Context(), proxyObserverKey{}, nil)
+	}
+	cli, err := c.proxyClientForContext(proxyCtx, a)
 	if err != nil {
 		return nil, err // D4：无可用节点，不回退直连
 	}
@@ -606,8 +614,9 @@ func (c *Client) ChatStreamWithPolicyObj(ctx context.Context, a *auth.Auth, obj 
 
 // chatStreamPrepared 发送已改写完毕的出站请求体并处理响应。
 func (c *Client) chatStreamPrepared(ctx context.Context, a *auth.Auth, outBody []byte, policy StreamPolicy) (rc io.ReadCloser, status int, respBody []byte, headers http.Header, err error) {
+	dispatched := false
 	defer func() {
-		observeChat(ctx, ChatObservation{Phase: "result", Status: status, ResponseHeaders: headers, ErrorBody: respBody, Err: err})
+		observeChat(ctx, ChatObservation{Phase: "result", Dispatched: dispatched, Status: status, ResponseHeaders: headers, ErrorBody: respBody, Err: err})
 	}()
 	outBody, err = c.accountEffortBody(a, outBody)
 	if err != nil {
@@ -654,7 +663,7 @@ func (c *Client) chatStreamPrepared(ctx context.Context, a *auth.Auth, outBody [
 	// 会把长流式回答再次掐断，那就白改了。
 	// reqproxy（账号级统一路由）：先经钩子取该账号的 client（代理 Transport 或直连原样），
 	// 再清零 Timeout。D4：钩子报错（无可用节点）直接失败，不回退直连。
-	baseCli, err := c.proxyClientForContext(ctx, a)
+	baseCli, err := c.proxyClientForContext(reqCtx, a)
 	if err != nil {
 		headerTimer.Stop()
 		cancel()
@@ -665,10 +674,20 @@ func (c *Client) chatStreamPrepared(ctx context.Context, a *auth.Auth, outBody [
 	// A 307/308 can otherwise replay the inference POST outside the owner's
 	// budget and without another permission check. This copy serves Chat only.
 	cli.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	if err = reqCtx.Err(); err == nil {
-		if admit, _ := ctx.Value(chatAdmissionKey{}).(func() error); admit != nil {
-			err = admit()
-		}
+	// Capture may synchronously redact a large payload. Finish it before the
+	// final permission/deadline check, leaving no callback before the POST.
+	if reqCtx.Err() == nil {
+		observeChat(ctx, ChatObservation{Phase: "request", URL: req.URL.Scheme + "://" + req.URL.Host + req.URL.Path, RequestHeaders: req.Header, Body: outBody})
+	}
+	admission, _ := ctx.Value(chatAdmissionKey{}).(chatAdmission)
+	if err = reqCtx.Err(); err == nil && admission.check != nil {
+		err = admission.check(reqCtx)
+	}
+	if err == nil {
+		err = reqCtx.Err()
+	}
+	if err == nil && admission.start != nil {
+		err = admission.start()
 	}
 	if err != nil {
 		headerTimer.Stop()
@@ -678,7 +697,7 @@ func (c *Client) chatStreamPrepared(ctx context.Context, a *auth.Auth, outBody [
 		}
 		return nil, 0, nil, nil, err
 	}
-	observeChat(ctx, ChatObservation{Phase: "request", URL: req.URL.Scheme + "://" + req.URL.Host + req.URL.Path, RequestHeaders: req.Header, Body: outBody})
+	dispatched = true
 	resp, err := doUpstream(&cli, req)
 	// 声明"响应头已到"：若回调抢先抢到 CAS，这里会失败且 headerTimedOut 已置位。
 	alreadyArrived := headerArrived.CompareAndSwap(false, true)

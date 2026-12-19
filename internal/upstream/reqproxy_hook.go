@@ -119,6 +119,63 @@ func (c *Client) proxyClientFor(a *auth.Auth) (*http.Client, error) {
 }
 
 type proxyObserverKey struct{}
+type chatProxyDeadlineKey struct{}
+
+// WithChatProxyDeadline limits the legacy synchronous proxy lookup only. The
+// model response body has the lifetime of the original request.
+func WithChatProxyDeadline(ctx context.Context, deadline time.Time) context.Context {
+	return context.WithValue(ctx, chatProxyDeadlineKey{}, deadline)
+}
+
+func (c *Client) lookupRequestProxy(ctx context.Context, uid, region string) (*url.URL, error) {
+	deadline, limited := ctx.Value(chatProxyDeadlineKey{}).(time.Time)
+	if !limited {
+		return c.DialProxy(uid, region)
+	}
+	wait, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if err := wait.Err(); err != nil {
+		return nil, err
+	}
+	// DialProxy cannot be canceled halfway through a shared slot installation.
+	// Only the manager and immutable identifiers may outlive a timed-out wait.
+	// Bound outstanding lookups at the client's existing per-host pool size.
+	c.proxyWaitOnce.Do(func() { c.proxyWaiters = make(chan struct{}, 512) })
+	select {
+	case c.proxyWaiters <- struct{}{}:
+	case <-wait.Done():
+		return nil, wait.Err()
+	}
+	type result struct {
+		proxy *url.URL
+		err   error
+	}
+	done := make(chan result, 1)
+	go func(dial DialProxyFunc, slots chan struct{}, stopped <-chan struct{}) {
+		defer func() {
+			<-slots
+			if recover() != nil {
+				done <- result{err: errors.New("proxy lookup interrupted")}
+			}
+		}()
+		select {
+		case <-stopped:
+			return
+		default:
+		}
+		proxy, err := dial(uid, region)
+		done <- result{proxy, err}
+	}(c.DialProxy, c.proxyWaiters, wait.Done())
+	select {
+	case r := <-done:
+		if err := wait.Err(); err != nil {
+			return nil, err
+		}
+		return r.proxy, r.err
+	case <-wait.Done():
+		return nil, wait.Err()
+	}
+}
 
 // WithProxyObserver observes only the model request carrying this context,
 // after proxy selection. Maintenance calls never inherit the observer.
@@ -156,7 +213,7 @@ func (c *Client) proxyClientForContext(ctx context.Context, a *auth.Auth) (*http
 		}
 		return c.wireClient(c.accountClientFor(c.HTTP, a, nil)), nil
 	}
-	proxy, err := c.DialProxy(ao.uid, ao.region)
+	proxy, err := c.lookupRequestProxy(ctx, ao.uid, ao.region)
 	if err != nil {
 		// D4：无可用节点，调用方必须让请求失败。
 		// 包一层哨兵：账号侧可以识别出"这是代理池的错"，不惩罚账号。

@@ -23,3 +23,10 @@ const (
 type ChatEventSink interface {
 	WriteChatEvent(ChatEvent) error
 }
+
+// ChatWireObserver receives borrowed events immediately before their
+// normalized Chat SSE write. The writer must confirm the write and flush.
+// Unlike ChatEventSink, it does not replace SSE encoding.
+type ChatWireObserver interface {
+	ObserveChatWireEvent(ChatEvent)
+}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"workbuddy2api/internal/cacheroute"
 	"workbuddy2api/internal/growthlimit"
 	"workbuddy2api/internal/haozhuma"
 	"workbuddy2api/internal/responsehistory"
@@ -244,6 +245,7 @@ type Config struct {
 		Enabled              bool    `json:"enabled"`
 		Shadow               bool    `json:"shadow"`
 		WaitTimeout          string  `json:"wait_timeout"`
+		PinnedWaitTimeout    string  `json:"pinned_wait_timeout,omitempty"`
 		MaxPending           int     `json:"max_pending_per_account"`
 		MaxPendingTotal      int     `json:"max_pending_total"`
 		MaxCandidates        int     `json:"max_candidates"`
@@ -259,11 +261,12 @@ type Config struct {
 		QueueAging           string  `json:"queue_aging"`
 		MaxPendingPerSession int     `json:"max_pending_per_session"`
 	} `json:"cache_routing"`
-	CacheWaitTimeout time.Duration `json:"-"`
-	CachePrefixTTL   time.Duration `json:"-"`
-	ActiveLeaseMin   time.Duration `json:"-"`
-	ActiveLeaseMax   time.Duration `json:"-"`
-	QueueAging       time.Duration `json:"-"`
+	CacheWaitTimeout       time.Duration `json:"-"`
+	CachePinnedWaitTimeout time.Duration `json:"-"`
+	CachePrefixTTL         time.Duration `json:"-"`
+	ActiveLeaseMin         time.Duration `json:"-"`
+	ActiveLeaseMax         time.Duration `json:"-"`
+	QueueAging             time.Duration `json:"-"`
 
 	// 解析后
 	SoftRateDur          time.Duration `json:"-"`
@@ -687,6 +690,13 @@ func (c *Config) normalize() error {
 	}
 	if c.CacheWaitTimeout, err = time.ParseDuration(c.CacheRouting.WaitTimeout); err != nil || c.CacheWaitTimeout <= 0 {
 		return fmt.Errorf("cache_routing.wait_timeout must be a positive duration")
+	}
+	// Leave the absent raw field empty to preserve the existing overlap fingerprint.
+	c.CachePinnedWaitTimeout = cacheroute.MaxPinnedWait
+	if raw := c.CacheRouting.PinnedWaitTimeout; raw != "" {
+		if c.CachePinnedWaitTimeout, err = time.ParseDuration(raw); err != nil || c.CachePinnedWaitTimeout <= 0 || c.CachePinnedWaitTimeout > cacheroute.MaxPinnedWait {
+			return fmt.Errorf("cache_routing.pinned_wait_timeout must be positive and at most %s", cacheroute.MaxPinnedWait)
+		}
 	}
 	if c.CachePrefixTTL, err = time.ParseDuration(c.CacheRouting.TTL); err != nil || c.CachePrefixTTL <= 0 {
 		return fmt.Errorf("cache_routing.prefix_ttl must be a positive duration")

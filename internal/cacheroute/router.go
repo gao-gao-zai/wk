@@ -20,10 +20,14 @@ import (
 	"workbuddy2api/internal/session"
 )
 
+// MaxPinnedWait bounds the whole pre-dispatch interval of a protected request.
+const MaxPinnedWait = 15 * time.Second
+
 type Config struct {
 	Disabled             bool
 	Shadow               bool
 	WaitTimeout          time.Duration
+	PinnedWaitTimeout    time.Duration
 	MaxPending           int
 	MaxPendingTotal      int
 	MaxCandidates        int
@@ -76,19 +80,23 @@ type Plan struct {
 }
 
 type Router struct {
-	mu        sync.Mutex
-	cfg       Config
-	records   map[string]*list.Element
-	roots     map[string]map[string]*record
-	lru       *list.List
-	perf      map[string]performance
-	nextPrune time.Time
-	sequence  atomic.Uint64
+	mu          sync.Mutex
+	cfg         Config
+	records     map[string]*list.Element
+	roots       map[string]map[string]*record
+	lru         *list.List
+	perf        map[string]performance
+	nextPrune   time.Time
+	sequence    atomic.Uint64
+	firstOutput firstOutputHistory
 }
 
 func New(cfg Config) (*Router, error) {
 	if cfg.WaitTimeout <= 0 {
 		cfg.WaitTimeout = 5 * time.Second
+	}
+	if cfg.PinnedWaitTimeout <= 0 || cfg.PinnedWaitTimeout > MaxPinnedWait {
+		cfg.PinnedWaitTimeout = MaxPinnedWait
 	}
 	if cfg.MaxPending <= 0 {
 		cfg.MaxPending = 8
@@ -299,6 +307,37 @@ func (r *Router) prune(now time.Time) {
 	}
 }
 
+func (rec *record) estimate(matched int) int {
+	return int(float64(rec.input) * float64(matched) / float64(rec.trace.Bytes) * rec.confidence)
+}
+
+// EstimatePrefix reads one binding for diagnostics, including a primary
+// omitted from the shortlist. No observation or LRU state is changed.
+func (r *Router) EstimatePrefix(uid string, t Trace) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rec := r.roots[t.Root][uid]
+	if rec == nil || time.Since(rec.at) > r.cfg.TTL {
+		return 0
+	}
+	return rec.estimate(commonBytes(rec.trace, t))
+}
+
+// MayPin only rules out a large match. If any record could cross the
+// threshold the caller must still revalidate eligibility and rank all
+// candidates with the current pool state. Never return an account here.
+func (r *Router) MayPin(t Trace, above int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	for _, rec := range r.roots[t.Root] {
+		if rec.input > above && now.Sub(rec.at) <= r.cfg.TTL && rec.estimate(commonBytes(rec.trace, t)) > above {
+			return true
+		}
+	}
+	return false
+}
+
 // Plans selects a small shortlist with comparable cache coverage, then ranks
 // estimated wait + uncached prefill. Near ties keep the existing primary.
 func (r *Router) Plans(primary string, t Trace, states []pool.RoutingState, tried map[string]bool) []Plan {
@@ -332,7 +371,7 @@ func (r *Router) PlansWithBest(primary string, t Trace, states []pool.RoutingSta
 		cached := 0
 		if rec != nil {
 			matched := commonBytes(rec.trace, t)
-			cached = int(float64(rec.input) * float64(matched) / float64(rec.trace.Bytes) * rec.confidence)
+			cached = rec.estimate(matched)
 			if matched > bestMatch || (matched == bestMatch && rec.trace.Generation > newest) {
 				bestMatch = matched
 				newest = rec.trace.Generation

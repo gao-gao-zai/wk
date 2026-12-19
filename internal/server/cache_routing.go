@@ -11,6 +11,7 @@ import (
 
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/cacheroute"
+	"workbuddy2api/internal/groups"
 	"workbuddy2api/internal/inference"
 	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/session"
@@ -26,6 +27,17 @@ type chatRoute struct {
 	firstPending       bool
 	lease              session.Lease
 	pinnedUID          string // request-scoped, survives scope rechecks and retries
+	started            time.Time
+	pinHint            pool.RoutingState
+	strongest          int
+	entryBest          int
+	primaryEstimate    int
+	eligible           int
+	stream             bool
+	queueSample        pool.QueueSample
+	released           time.Time
+	firstRank          outputRanking
+	accountGroups      []string
 	trace              cacheroute.Trace
 	wait               time.Duration
 	predicted          int
@@ -46,12 +58,22 @@ func (c *chatRoute) admissionEnabled() bool {
 func (c *chatRoute) request(related bool) pool.RouteRequest {
 	return pool.RouteRequest{Tenant: c.tenant, Session: c.key, Prefix: c.trace.Root, Related: related, NoAlternatives: c.pinnedUID != ""}
 }
-func (c *chatRoute) pickUID(uid string, related bool, tried, allow map[string]bool) *auth.Auth {
+func (c *chatRoute) pickUID(ctx context.Context, uid string, related bool, tried, allow map[string]bool) *auth.Auth {
 	if c.authorityErr != nil {
 		return nil
 	}
+	if c.pinnedUID != "" {
+		claimCtx, cancel := c.beforeSend(ctx)
+		defer cancel()
+		if p := c.h.cfg.Pool; !p.SharedEnabled() {
+			a, err := p.PickAndAcquireByUIDForRouteContext(claimCtx, uid, c.model, c.request(related), tried, allow)
+			c.authorityErr = err
+			return a
+		}
+		ctx = claimCtx
+	}
 	if p := c.h.cfg.Pool; p.SharedEnabled() {
-		a, l, err := p.AcquireShared(c.model, c.request(related), tried, allow, uid, c.admissionEnabled())
+		a, l, err := p.AcquireSharedContext(ctx, c.model, c.request(related), tried, allow, uid, c.admissionEnabled())
 		c.authorityErr = err
 		if a != nil {
 			if c.poolLeases == nil {
@@ -66,7 +88,12 @@ func (c *chatRoute) pickUID(uid string, related bool, tried, allow map[string]bo
 	}
 	return c.h.cfg.Pool.PickAndAcquireByUIDForModel(uid, c.model)
 }
-func (c *chatRoute) release(uid string) error {
+func (c *chatRoute) release(uid string) (err error) {
+	defer func() {
+		if err == nil {
+			c.released = time.Now()
+		}
+	}()
 	if p := c.h.cfg.Pool; p.SharedEnabled() {
 		if l, ok := c.poolLeases[uid]; ok {
 			delete(c.poolLeases, uid)
@@ -94,18 +121,34 @@ func routeNamespace(r *http.Request) string {
 }
 
 func (h *Handler) beginResolvedChatRoute(r *http.Request, identity session.Identity, model string, doc map[string]any, allow map[string]bool) *chatRoute {
-	c := &chatRoute{h: h, source: identity.Source, model: model, reason: "rotation"}
+	return h.beginChatRouteAt(time.Now(), r, identity, model, doc, allow)
+}
+
+func (h *Handler) beginChatRouteAt(started time.Time, r *http.Request, identity session.Identity, model string, doc map[string]any, allow map[string]bool) *chatRoute {
+	c := &chatRoute{started: started, h: h, source: identity.Source, model: model, reason: "rotation", primaryEstimate: -1}
+	c.stream, _ = doc["stream"].(bool)
 	c.anthropicAffinity, _ = r.Context().Value(anthropicAffinityKey{}).(*anthropicAffinity)
 	preferred := ""
-	states := h.cfg.Pool.RoutingStates(model, allow)
-	if c.authorityErr = h.cfg.Pool.SharedError(); c.authorityErr != nil {
+	// The pin decision itself requires a scoped snapshot. Even that first
+	// read must respect cancellation and the outer limit.
+	readCtx, cancelRead := context.WithDeadline(r.Context(), started.Add(cacheroute.MaxPinnedWait))
+	states, readErr := h.cfg.Pool.RoutingStatesContext(readCtx, model, allow)
+	cancelRead()
+	if c.authorityErr = readErr; c.authorityErr != nil {
 		return c
+	}
+	for _, state := range states {
+		if state.Healthy && !state.Unattached {
+			c.eligible++
+		}
 	}
 	if h.cacheRouter != nil {
 		c.tenant = h.cacheRouter.Hash(routeNamespace(r))
 		c.trace = h.cacheRouter.Build(routeNamespace(r), model, doc)
 		if c.admissionEnabled() {
 			plans, best := h.cacheRouter.PlansWithBest("", c.trace, states, nil)
+			c.strongest = best.CacheTokens
+			c.entryBest = best.CacheTokens
 			if best.CacheTokens > noSwitchAbove {
 				preferred, c.pinnedUID = best.UID, best.UID
 			} else if len(plans) > 0 {
@@ -114,6 +157,7 @@ func (h *Handler) beginResolvedChatRoute(r *http.Request, identity session.Ident
 		}
 	}
 	if identity.Empty() || h.cfg.Session == nil || identity.Source == "prefix" && (h.cacheRouter == nil || h.cacheRouter.Config().Shadow) {
+		c.rememberPin(states)
 		return c
 	}
 	c.key = identity.AccountKey(model)
@@ -127,30 +171,30 @@ func (h *Handler) beginResolvedChatRoute(r *http.Request, identity session.Ident
 
 func (c *chatRoute) resolveBinding(ctx context.Context, states []pool.RoutingState, allow map[string]bool, preferred string, deferNew bool) {
 	h := c.h
-	current, legacy, err := h.cfg.Session.LookupRoute(ctx, c.key, c.legacyKey)
-	if err != nil {
-		c.authorityErr = err
-		return
-	}
-	valid := false
-	for _, state := range states {
-		if !state.Healthy {
-			continue
-		}
-		if state.UID == current.UID || state.UID == legacy.UID {
-			valid = true
-			if state.UID == legacy.UID {
-				preferred = legacy.UID
-			}
-			break
-		}
-	}
-	if preferred == "" && !valid && c.admissionEnabled() && !h.cacheRouter.Config().ProtectionDisabled {
-		if deferNew {
-			c.firstPending = true
+	warm := preferred != ""
+	if !warm {
+		current, legacy, err := h.cfg.Session.LookupRoute(ctx, c.key, c.legacyKey)
+		if err != nil {
+			c.authorityErr = err
 			return
 		}
-		preferred = h.cfg.Pool.RecommendRoute(c.model, c.request(false), nil, allow)
+		valid := false
+		for _, state := range states {
+			if state.Healthy && (state.UID == current.UID || state.UID == legacy.UID) {
+				valid = true
+				if state.UID == legacy.UID {
+					preferred = legacy.UID
+				}
+				break
+			}
+		}
+		if !valid && c.admissionEnabled() && !h.cacheRouter.Config().ProtectionDisabled {
+			if deferNew {
+				c.firstPending = true
+				return
+			}
+			preferred = h.cfg.Pool.RecommendRoute(c.model, c.request(false), nil, allow)
+		}
 	}
 	var healthy, available []string
 	for _, s := range states {
@@ -163,10 +207,22 @@ func (c *chatRoute) resolveBinding(ctx context.Context, states []pool.RoutingSta
 	}
 	sort.Strings(healthy)
 	sort.Strings(available)
-	c.lease, _, c.authorityErr = h.cfg.Session.ResolveLeaseWithCandidatesChecked(c.key, allow, preferred, healthy, available)
+	if c.pinnedUID != "" {
+		resolveCtx, cancel := c.beforeSend(ctx)
+		defer cancel()
+		c.lease, _, c.authorityErr = h.cfg.Session.ResolvePinnedRoute(resolveCtx, c.key, c.legacyKey, allow, c.pinnedUID, healthy)
+	} else if warm {
+		c.lease, _, c.authorityErr = h.cfg.Session.ResolvePreferredRoute(ctx, c.key, c.legacyKey, allow, preferred, healthy, available)
+	} else {
+		c.lease, _, c.authorityErr = h.cfg.Session.ResolveLeaseWithCandidatesChecked(c.key, allow, preferred, healthy, available)
+	}
 	if c.pinnedUID != "" && c.lease.UID != "" {
 		// The existing authorized, healthy binding wins over a faster prefix match.
 		c.pinnedUID = c.lease.UID
+	}
+	c.rememberPin(states)
+	if c.lease.UID != "" && h.cacheRouter != nil {
+		c.primaryEstimate = h.cacheRouter.EstimatePrefix(c.lease.UID, c.trace)
 	}
 }
 
@@ -176,8 +232,11 @@ func (c *chatRoute) acquireFirst(ctx context.Context, allow map[string]bool) (*a
 	c.firstPending = false
 	p := c.h.cfg.Pool
 	var preferred string
+	var candidates []pool.RoutingState
 	a, lease, binding, err := p.AcquireNewRoute(ctx, c.model, c.request(false), allow, c.h.cfg.Session, c.legacyKey, func(states []pool.RoutingState) bool {
 		plans, best := c.h.cacheRouter.PlansWithBest("", c.trace, states, nil)
+		c.strongest = max(c.strongest, best.CacheTokens)
+		candidates = states
 		if best.CacheTokens > noSwitchAbove {
 			preferred, c.pinnedUID = best.UID, best.UID
 		} else if len(plans) > 0 {
@@ -197,6 +256,7 @@ func (c *chatRoute) acquireFirst(ctx context.Context, allow map[string]bool) (*a
 			c.releaseBeforeDispatch(ctx, a.UID)
 			return nil, err
 		}
+		c.compareOutput(a.UID, nil, candidates)
 		return a, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -204,8 +264,10 @@ func (c *chatRoute) acquireFirst(ctx context.Context, allow map[string]bool) (*a
 	}
 	// Another request may have created this binding or filled the pool.
 	// Keep normal sticky routing, per-account queues and switch budgets.
-	states := p.RoutingStates(c.model, allow)
-	if err := p.SharedError(); err != nil {
+	readCtx, cancelRead := c.beforeSend(ctx)
+	states, err := p.RoutingStatesContext(readCtx, c.model, allow)
+	cancelRead()
+	if err != nil {
 		return nil, err
 	}
 	c.resolveBinding(ctx, states, allow, preferred, false)
@@ -217,16 +279,50 @@ func (c *chatRoute) acquire(ctx context.Context, tried, allow map[string]bool) (
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if c.authorityErr != nil {
+			inference.FromContext(ctx).RecordAdmissionError(c.authorityErr)
+			if errors.Is(c.authorityErr, context.DeadlineExceeded) && c.pinExpired() {
+				return nil, nil
+			}
+			return nil, c.authorityErr
+		}
+		if c.pinExpired() {
+			return nil, nil
+		}
 		if c.recheck != nil {
 			latest, err := c.recheck()
 			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) && c.pinExpired() {
+					return nil, ctx.Err()
+				}
 				return nil, err
 			}
 			allow = latest
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if c.pinExpired() {
+			return nil, nil
+		}
 		acct, err := c.acquireOnce(ctx, tried, allow)
+		if errors.Is(err, errNewCachePin) {
+			continue
+		}
 		if err != nil {
 			inference.FromContext(ctx).RecordAdmissionError(err)
+			if errors.Is(err, context.DeadlineExceeded) && c.pinExpired() {
+				return nil, ctx.Err()
+			}
+		}
+		if err == nil && c.pinExpired() {
+			if acct != nil {
+				c.releaseBeforeDispatch(ctx, acct.UID)
+			}
+			return nil, ctx.Err()
+		}
+		if acct != nil {
+			c.released = time.Time{}
 		}
 		if !errors.Is(err, pool.ErrRouteScopeChanged) {
 			return acct, err
@@ -242,13 +338,18 @@ func (c *chatRoute) routePlans(states []pool.RoutingState, tried map[string]bool
 	r := c.h.cacheRouter
 	if c.pinnedUID == "" {
 		plans, best := r.PlansWithBest(c.lease.UID, c.trace, states, tried)
+		c.strongest = max(c.strongest, best.CacheTokens)
 		if !c.admissionEnabled() || best.CacheTokens <= noSwitchAbove {
 			return plans
 		}
-		c.pinnedUID = c.lease.UID
-		if c.pinnedUID == "" {
-			c.pinnedUID = best.UID
+		c.pinnedUID = best.UID
+		for _, state := range states {
+			if state.UID == c.lease.UID && state.Healthy && !tried[state.UID] {
+				c.pinnedUID = c.lease.UID
+				break
+			}
 		}
+		c.rememberPin(states)
 	}
 	for i, state := range states {
 		if state.UID == c.pinnedUID {
@@ -275,11 +376,23 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 		}
 	}
 	p := c.h.cfg.Pool
-	states := p.RoutingStates(c.model, allow)
-	if err := p.SharedError(); err != nil {
-		return nil, err
+	c.firstRank = outputRanking{}
+	var states []pool.RoutingState
+	if c.pinnedUID != "" && c.pinHint.UID == c.pinnedUID {
+		// The hint only chooses direct vs queued admission. Both paths
+		// revalidate the target under the authoritative reservation lock.
+		if tried[c.pinnedUID] || allow != nil && !allow[c.pinnedUID] {
+			return nil, nil
+		}
+		states = []pool.RoutingState{c.pinHint}
+	} else {
+		states = p.RoutingStates(c.model, allow)
+		if err := p.SharedError(); err != nil {
+			return nil, err
+		}
 	}
 	var acct *auth.Auth
+	queuedPrimaryHealthy := false
 	c.predicted = 0
 	if c.h.cacheRouter != nil {
 		cfg := c.h.cacheRouter.Config()
@@ -293,6 +406,13 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 				c.shadowUID = plan.UID
 			} else {
 				remaining := cfg.WaitTimeout - c.wait
+				if c.pinnedUID != "" {
+					remaining = time.Until(c.pinDeadline())
+					if remaining <= 0 {
+						c.pinExpired()
+						return nil, nil
+					}
+				}
 				// A comparably warm ready candidate can bypass a predicted
 				// wait that exceeds the remaining queue budget.
 				if plan.QueueSeconds > remaining.Seconds() {
@@ -307,19 +427,26 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 				// first to fail a preferred pick, then to register. The queue transaction
 				// also grants immediately if the slot became free in the meantime.
 				if !p.SharedEnabled() || remaining <= 0 || plan.QueueSeconds <= 0 {
-					acct = c.pickUID(plan.UID, plan.CacheTokens >= 512, tried, allow)
+					acct = c.pickUID(ctx, plan.UID, plan.CacheTokens >= 512, tried, allow)
 				}
 				usedAlternate := false
 				if c.authorityErr != nil {
 					return nil, c.authorityErr
 				}
+				if acct != nil && c.pinnedUID == "" && len(tried) == 0 && c.wait == 0 {
+					c.compareOutput(acct.UID, plans, states)
+				}
 				if acct == nil && remaining > 0 {
 					start := time.Now()
-					waitCtx, cancel := context.WithTimeout(ctx, remaining)
+					deadline := start.Add(remaining)
 					var alternatives pool.QueueAlternatives
 					if c.pinnedUID == "" {
 						alternatives = queueAlternatives(start, remaining, plan, plans, cfg, states, tried)
+					} else {
+						deadline = c.pinDeadline()
 					}
+					waitCtx, cancel := context.WithDeadline(ctx, deadline)
+					alternatives.Sample = &c.queueSample
 					var lease pool.Lease
 					var waitErr error
 					acct, lease, waitErr = p.WaitForRoute(waitCtx, plan.UID, c.model, cfg.MaxPending, cfg.MaxPendingTotal, c.request(plan.CacheTokens >= 512), tried, allow, alternatives, c.recheck)
@@ -335,6 +462,10 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 						inference.FromContext(ctx).RecordAdmissionError(waitErr)
 						c.queueReason = waitErr.Error()
 					} else if acct != nil && acct.UID != plan.UID {
+						// Both queue implementations checked the target's health
+						// and eligibility in the transaction granting the switch.
+						// A healthy primary changes only on confirmed success.
+						queuedPrimaryHealthy = plan.UID == c.lease.UID
 						usedAlternate = true
 						c.queueReason = "early_cold_switch"
 						c.reason = "availability_fallback"
@@ -357,7 +488,7 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 						}
 						return nil, err
 					}
-					if errors.Is(waitErr, pool.ErrRouteScopeChanged) || errors.Is(waitErr, pool.ErrRouteScopeRevoked) {
+					if errors.Is(waitErr, pool.ErrRouteScopeChanged) || errors.Is(waitErr, pool.ErrRouteScopeRevoked) || errors.Is(waitErr, groups.ErrAuthority) || errors.Is(waitErr, errRiskHold) {
 						return nil, waitErr
 					}
 					if err := ctx.Err(); err != nil {
@@ -365,6 +496,40 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 							c.releaseBeforeDispatch(ctx, acct.UID)
 						}
 						return nil, err
+					}
+					// A concurrent completion may have established a large
+					// prefix while the ticket was queued. A suggested alternate
+					// must never escape such a pin, even on a later retry.
+					// A successful grant already checked health and capacity.
+					// Avoid another shared transaction when the local prefix
+					// index proves there is no possible pin. Failed grants still
+					// need fresh candidates before an ordinary fallback.
+					if c.pinnedUID == "" && (acct == nil || c.h.cacheRouter.MayPin(c.trace, noSwitchAbove)) {
+						var readErr error
+						states, readErr = p.RoutingStatesContext(ctx, c.model, allow)
+						if readErr != nil {
+							if acct != nil {
+								c.releaseBeforeDispatch(ctx, acct.UID)
+							}
+							return nil, readErr
+						}
+						plans = c.routePlans(states, tried)
+						if c.pinnedUID != "" {
+							if acct == nil || acct.UID != c.pinnedUID {
+								if acct != nil {
+									c.releaseBeforeDispatch(ctx, acct.UID)
+									if c.authorityErr != nil {
+										return nil, c.authorityErr
+									}
+								}
+								c.queueReason = "prefix_pinned"
+								return nil, errNewCachePin
+							}
+							if len(plans) > 0 {
+								plan = plans[0]
+								usedAlternate = false
+							}
+						}
 					}
 				}
 				if acct != nil && !usedAlternate {
@@ -380,8 +545,14 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 				} else if acct == nil {
 					// Budget exhausted/queue full: reconsider warm accounts
 					// before permitting a cold availability fallback.
-					for _, other := range c.h.cacheRouter.Plans(c.lease.UID, c.trace, p.RoutingStates(c.model, allow), tried) {
-						if acct = c.pickUID(other.UID, other.CacheTokens >= 512, tried, allow); acct != nil {
+					if remaining <= 0 {
+						plans = c.routePlans(p.RoutingStates(c.model, allow), tried)
+						if c.pinnedUID != "" {
+							return nil, errNewCachePin
+						}
+					}
+					for _, other := range plans {
+						if acct = c.pickUID(ctx, other.UID, other.CacheTokens >= 512, tried, allow); acct != nil {
 							c.predicted = other.CacheTokens
 							c.reason = "warm_switch"
 							break
@@ -392,7 +563,7 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 		}
 	}
 	if acct == nil && c.lease.UID != "" && !tried[c.lease.UID] && (allow == nil || allow[c.lease.UID]) {
-		acct = c.pickUID(c.lease.UID, false, tried, allow)
+		acct = c.pickUID(ctx, c.lease.UID, false, tried, allow)
 		if acct != nil {
 			c.reason = "primary"
 		}
@@ -426,7 +597,7 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 		c.releaseBeforeDispatch(ctx, acct.UID)
 		return nil, err
 	}
-	if c.key != "" && c.lease.UID != "" && acct.UID != c.lease.UID {
+	if !queuedPrimaryHealthy && c.key != "" && c.lease.UID != "" && acct.UID != c.lease.UID {
 		healthy := p.HealthyForModel(c.lease.UID, c.model) && (allow == nil || allow[c.lease.UID])
 		if err := p.SharedError(); err != nil {
 			c.releaseBeforeDispatch(ctx, acct.UID)
@@ -522,16 +693,19 @@ func (c *chatRoute) log(st *chatStat) {
 	if c.h.cacheRouter == nil {
 		return
 	}
-	active, hot := c.h.cfg.Pool.RouteActivity(st.uid)
+	var active, hot int
+	if st.uid != "" && st.upstreamAttempts > 0 {
+		active, hot = c.h.cfg.Pool.RouteActivity(st.uid)
+	}
 	hash := c.lease.Hash
 	if hash == "" {
 		hash = c.trace.Root
 	}
-	// Keep admission metrics at the original sampling point. Only the
-	// outcome of a pending switch depends on the outer protocol writer.
+	// Sample activity only after the accounting/release path. A failed
+	// admission without a send needs no extra coordination read.
 	logResult := func(result string) {
 		const format = "[cache_route] response_id=%q key_source=%s key_hash=%s primary_hash=%s account_hash=%s binding_version=%d reason=%s shadow_account_hash=%s predicted_cache=%d actual_cache=%d cache_known=%t input_tokens=%d queue_ms=%d queue_result=%q active_sessions=%d hot_sessions=%d status=%d%s switch_result=%q"
-		log.Printf(format, st.id, c.source, hash, c.h.cacheRouter.Hash(c.lease.UID), c.h.cacheRouter.Hash(st.uid), c.lease.Version, c.reason, c.h.cacheRouter.Hash(c.shadowUID), c.predicted, st.cacheRead, c.cacheKnown, st.inputTokens, c.wait.Milliseconds(), c.queueReason, active, hot, st.status, st.workBuddyTiming.logFields(st.start), result)
+		log.Printf(format+"%s", st.id, c.source, hash, c.h.cacheRouter.Hash(c.lease.UID), c.h.cacheRouter.Hash(st.uid), c.lease.Version, c.reason, c.h.cacheRouter.Hash(c.shadowUID), c.predicted, st.cacheRead, c.cacheKnown, st.inputTokens, c.wait.Milliseconds(), c.queueReason, active, hot, st.status, st.workBuddyTiming.logFields(st.start), result, c.admissionLogFields())
 	}
 	if a := c.anthropicAffinity; a != nil && a.finishSwitch != nil {
 		a.logSwitch = logResult

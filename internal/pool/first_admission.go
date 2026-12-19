@@ -12,25 +12,12 @@ import (
 )
 
 // Equal-weight first placements spread across idle accounts before filling
-// another slot. Do not change the ranking of warm routes or borrowed slots.
-func (p *Pool) firstRouteLocked(model string, r RouteRequest, allow map[string]bool, now time.Time) string {
-	var best, reserved string
+// another slot. Do not change the ranking of warm routes or account switches.
+func (p *Pool) firstRouteLocked(model string, r RouteRequest, allow map[string]bool, now time.Time) (uid, deferredUID string) {
+	var best, reserved firstRouteTier
 	var weight float64
 	shared := p.SharedEnabled()
 	excluded := make(map[string]bool)
-	less := func(uid, other string) bool {
-		if other == "" {
-			return true
-		}
-		a, b := p.byUID[uid], p.byUID[other]
-		if x, y := a.inFlight.Load(), b.inFlight.Load(); x != y {
-			return x < y
-		}
-		if !a.lastUsed.Equal(b.lastUsed) {
-			return a.lastUsed.Before(b.lastUsed)
-		}
-		return uid < other
-	}
 	mixed := false
 	for uid, e := range p.byUID {
 		if shared && e.a.Snapshot().FilePath == "" {
@@ -46,20 +33,18 @@ func (p *Pool) firstRouteLocked(model string, r RouteRequest, allow map[string]b
 		}
 		weight = w
 		if p.reservedLocked(uid, r, now) {
-			if less(uid, reserved) {
-				reserved = uid
-			}
-		} else if less(uid, best) {
-			best = uid
+			p.addFirstRouteCandidateLocked(&reserved, uid, e)
+		} else {
+			p.addFirstRouteCandidateLocked(&best, uid, e)
 		}
 	}
 	if mixed {
-		return p.recommendRouteLocked(model, r, excluded, allow, now)
+		return p.recommendRouteLocked(model, r, excluded, allow, now), ""
 	}
-	if best == "" {
-		return reserved
+	if best.oldest == "" {
+		best = reserved
 	}
-	return best
+	return p.preferFirstRouteBalanceLocked(best, now)
 }
 
 // AcquireNewRoute never queues. A nil account without an error means a
@@ -102,7 +87,7 @@ func (p *Pool) acquireNewLocked(ctx context.Context, s *sharedPool, nonce [24]by
 	if r.Session == "" || !p.admission.Enabled || hasPrefix(p.routingStatesLocked(model, allow)) {
 		return nil, Lease{}, session.Lease{}, nil
 	}
-	uid := p.firstRouteLocked(model, r, allow, time.Now())
+	uid, deferredUID := p.firstRouteLocked(model, r, allow, time.Now())
 	if uid == "" {
 		return nil, Lease{}, session.Lease{}, nil
 	}
@@ -127,5 +112,10 @@ func (p *Pool) acquireNewLocked(ctx context.Context, s *sharedPool, nonce [24]by
 		e.inFlight.Add(1)
 		p.startRouteLocked(uid, r, time.Now())
 	}
+	if deferredUID != "" {
+		p.byUID[deferredUID].firstAdmissionDeferred = true
+	}
+	e.firstAdmissionDeferred = false
+	p.lastFirstAdmissionUID = uid
 	return e.a, lease, binding, nil
 }

@@ -1,7 +1,9 @@
 package pool
 
 import (
+	"context"
 	"encoding/base64"
+	"errors"
 	"math"
 	"sort"
 	"time"
@@ -221,6 +223,10 @@ func (p *Pool) ReleaseRouteChecked(uid string, r RouteRequest) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.releaseRouteLocked(uid, r)
+}
+
+func (p *Pool) releaseRouteLocked(uid string, r RouteRequest) error {
 	if l := p.routeLeases[uid][routeLeaseKey(r)]; l != nil && l.active > 0 {
 		l.active--
 	}
@@ -269,6 +275,32 @@ func (p *Pool) PickAndAcquireByUIDForRoute(uid, model string, r RouteRequest, tr
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.pickAndAcquireByUIDForRouteLocked(uid, model, r, tried, allow)
+}
+
+// PickAndAcquireByUIDForRouteContext is the local pinned route admission path.
+func (p *Pool) PickAndAcquireByUIDForRouteContext(ctx context.Context, uid, model string, r RouteRequest, tried, allow map[string]bool) (*auth.Auth, error) {
+	if p.SharedEnabled() {
+		return nil, errors.New("shared admission requires an explicit request lease")
+	}
+	if err := p.mu.lockContext(ctx); err != nil {
+		return nil, err
+	}
+	defer p.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	a := p.pickAndAcquireByUIDForRouteLocked(uid, model, r, tried, allow)
+	if err := ctx.Err(); err != nil {
+		if a != nil {
+			_ = p.releaseRouteLocked(uid, r)
+		}
+		return nil, err
+	}
+	return a, nil
+}
+
+func (p *Pool) pickAndAcquireByUIDForRouteLocked(uid, model string, r RouteRequest, tried, allow map[string]bool) *auth.Auth {
 	now := time.Now()
 	model = normalizeModel(model)
 	if !p.readyRouteLocked(uid, model, tried, allow, now) {

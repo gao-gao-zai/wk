@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"sort"
 	"sync"
@@ -36,6 +37,30 @@ type BindingStore[V any] struct {
 	version  uint64
 	policy   BindingPolicy
 	onDelete func(string)
+}
+
+// A previous writer may still be persisting a binding while holding mu.
+// Do not start a delayed bind in a detached goroutine after the caller left.
+func (s *BindingStore[V]) lockContext(ctx context.Context) error {
+	if ctx.Done() == nil {
+		s.mu.Lock()
+		return nil
+	}
+	if s.mu.TryLock() {
+		return nil
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if s.mu.TryLock() {
+				return nil
+			}
+		}
+	}
 }
 
 func NewBindingStore[V any](policy BindingPolicy, entries map[string]Binding[V]) *BindingStore[V] {

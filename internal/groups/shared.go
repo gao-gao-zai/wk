@@ -41,6 +41,12 @@ func (s *Store) SetWritable(writable bool) { s.mu.Lock(); s.readOnly = !writable
 func (s *Store) reloadShared() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return s.reloadSharedLocked(ctx)
+}
+
+func (s *Store) reloadSharedLocked(ctx context.Context) error {
 	if s.shared == nil {
 		if _, err := os.Stat(s.renameJournalPath()); err == nil {
 			if err := s.recoverRename(!s.readOnly); err != nil {
@@ -56,25 +62,34 @@ func (s *Store) reloadShared() error {
 		}
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	return s.shared.Update(ctx, s.sharedKey, func(raw json.RawMessage) (json.RawMessage, error) {
+	var fresh *Store
+	err := s.shared.Update(ctx, s.sharedKey, func(raw json.RawMessage) (json.RawMessage, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if err := s.recoverRename(!s.readOnly); err != nil {
 			return nil, err
 		}
-		fresh := s.fresh()
+		fresh = s.fresh()
 		if err := fresh.loadAll(); err != nil {
 			return nil, err
 		}
 		if !fresh.hasGroupLocked(DefaultGroup) {
 			fresh.groups = append(fresh.groups, DefaultGroup)
 		}
-		s.install(fresh)
 		if len(raw) == 0 || string(raw) == "null" {
 			return json.RawMessage(`{"version":1}`), nil
 		}
 		return raw, nil
 	})
+	if err != nil {
+		return err
+	}
+	if fresh == nil {
+		return ErrAuthority
+	}
+	s.install(fresh)
+	return nil
 }
 
 func (s *Store) prepareWrite() error {
