@@ -1,5 +1,7 @@
 # WorkBuddy2API 并行重构路线图
 
+- 2026-12-19 完成转换器八项复审修复和回归，已在 `tyy32` [二次验收](04-protocol.md#二次验收)，未部署。
+- 2026-12-19 基于 `158cec2` 完成 [Anthropic Messages 契约重构](04-protocol.md#2026-12-19--anthropic-messages-契约重构) 和 [换号确认调整](05-storage.md#2026-12-19--anthropic-换号确认边界)。已在 `tyy32` 隔离验证，未部署。
 - [WorkBuddy 成功换号](05-storage.md) 在 `94ff343` 基础上调整后续会话粘性，已通过隔离验证，尚未部署。
 
 2026-12-19 基于 `f9fcc6f` 实现[新会话首次分配](05-storage.md#2026-12-19--新会话首次分配--隔离验证完成)，已以 `wb-admit-20261219-01` 上线。

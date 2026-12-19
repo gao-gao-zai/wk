@@ -43,8 +43,27 @@ func (d *chatDecoder) next() chatLine {
 		return out
 	}
 	var frame map[string]any
-	if json.Unmarshal([]byte(out.payload), &frame) != nil {
-		return out
+	if err := json.Unmarshal([]byte(out.payload), &frame); err != nil {
+		var badNumber *json.UnmarshalTypeError
+		if !errors.As(err, &badNumber) || !strings.HasPrefix(badNumber.Value, "number ") {
+			return out
+		}
+		// A syntactically valid but overflowing counter must not hide a
+		// text delta, a business error or the rest of the usage snapshot.
+		frame = nil
+		dec := json.NewDecoder(strings.NewReader(out.payload))
+		dec.UseNumber()
+		if dec.Decode(&frame) != nil {
+			return out
+		}
+		for key, value := range frame {
+			v, ok := normalizeFrameNumbers(value, key == "usage")
+			if !ok {
+				frame = map[string]any{"error": map[string]any{"type": "upstream_error", "message": "invalid numeric value in upstream frame"}}
+				break
+			}
+			frame[key] = v
+		}
 	}
 	out.valid = true
 	out.event = ChatEvent{Kind: ChatFrame, Frame: frame}
@@ -56,6 +75,36 @@ func (d *chatDecoder) next() chatLine {
 		out.event.Frame = frame
 	}
 	return out
+}
+
+// Slow path only for numeric overflow. Preserve the usual float64 shape.
+// Ignore out-of-range usage values, but never silently rewrite indices.
+func normalizeFrameNumbers(value any, optional bool) (any, bool) {
+	switch v := value.(type) {
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil {
+			return nil, optional
+		}
+		return f, true
+	case map[string]any:
+		for k, x := range v {
+			field, ok := normalizeFrameNumbers(x, optional)
+			if !ok {
+				return nil, false
+			}
+			v[k] = field
+		}
+	case []any:
+		for i, x := range v {
+			field, ok := normalizeFrameNumbers(x, optional)
+			if !ok {
+				return nil, false
+			}
+			v[i] = field
+		}
+	}
+	return value, true
 }
 
 // chatSemantic is shared by streaming and aggregation. Protocol encoders choose
@@ -74,10 +123,14 @@ type chatSemantic struct {
 	metadataBytes, indexSlots                      int
 	finished, frameFinished                        bool
 	seen                                           map[int]map[string]*strings.Builder
+	toolCursors                                    map[toolPosition]*toolCursor
+	toolIDs                                        map[choiceToolID]struct{}
+	tools                                          []any
+	declared                                       []string
 }
 
-func newChatSemantic() *chatSemantic {
-	return &chatSemantic{collectUsage: true, toolArgs: map[int]*strings.Builder{}, role: "assistant", finish: "stop", identifiers: map[string]any{}, toolCalls: map[int]map[string]any{}, seen: map[int]map[string]*strings.Builder{}}
+func newChatSemantic(tools []any) *chatSemantic {
+	return &chatSemantic{tools: tools, collectUsage: true, toolArgs: map[int]*strings.Builder{}, role: "assistant", finish: "stop", identifiers: map[string]any{}, toolCalls: map[int]map[string]any{}, seen: map[int]map[string]*strings.Builder{}}
 }
 func (s *chatSemantic) reserveIndex() error {
 	if s.indexSlots >= maxChatSemanticIndexes {
@@ -192,91 +245,24 @@ func (s *chatSemantic) normalize(obj map[string]any, fallbackID string) (map[str
 			}
 		}
 		calls, _ := delta["tool_calls"].([]any)
-		// Own each call/function map before deriving snapshot suffixes.
 		owned := make([]any, 0, len(calls))
 		for _, rawCall := range calls {
 			call, ok := rawCall.(map[string]any)
 			if !ok {
 				continue
 			}
-			fn, _ := call["function"].(map[string]any)
-			key := fmt.Sprintf("tool:%d", chatIndex(call["index"]))
-			if cursor[key] == nil {
-				if err := s.reserveIndex(); err != nil {
-					return nil, err
-				}
-				get(key)
+			part, err := s.normalizeTool(idx, call, false)
+			if err != nil {
+				return nil, err
 			}
-			args, _ := fn["arguments"].(string)
-			get(key).WriteString(args)
-			if name, _ := fn["name"].(string); name != "" {
-				if err := s.reserveMetadata(2*len(name) - get(key+":last_name").Len()); err != nil {
-					return nil, err
-				}
-				get(key + ":name").WriteString(name)
-				get(key + ":last_name").Reset()
-				get(key + ":last_name").WriteString(name)
-			}
-			if id, _ := call["id"].(string); id != "" {
-				if err := s.reserveMetadata(len(id) - get(key+":id").Len()); err != nil {
-					return nil, err
-				}
-				get(key + ":id").Reset()
-				get(key + ":id").WriteString(id)
-			}
-			owned = append(owned, call)
+			owned = append(owned, part)
 		}
 		for _, rawCall := range normalizedToolCalls(message) {
-			call := rawCall.(map[string]any)
-			fn, _ := call["function"].(map[string]any)
-			key := fmt.Sprintf("tool:%d", chatIndex(call["index"]))
-			if cursor[key] == nil {
-				if err := s.reserveIndex(); err != nil {
-					return nil, err
-				}
-				get(key)
+			part, err := s.normalizeTool(idx, rawCall.(map[string]any), true)
+			if err != nil {
+				return nil, err
 			}
-			copyFn := make(map[string]any, len(fn))
-			for k, v := range fn {
-				copyFn[k] = v
-			}
-			if args, exists := fn["arguments"].(string); exists {
-				if !strings.HasPrefix(args, get(key).String()) {
-					return nil, errConflictingToolSnapshot
-				}
-				part := snapshotSuffix(get(key).String(), args)
-				copyFn["arguments"] = part
-				get(key).WriteString(part)
-			}
-			if name, _ := fn["name"].(string); name != "" {
-				if previous := get(key + ":name").String(); previous != "" {
-					if name != previous && name != get(key+":last_name").String() {
-						return nil, errConflictingToolSnapshot
-					}
-					delete(copyFn, "name")
-				} else {
-					if err := s.reserveMetadata(2 * len(name)); err != nil {
-						return nil, err
-					}
-					get(key + ":name").WriteString(name)
-					get(key + ":last_name").WriteString(name)
-				}
-			}
-			if id, _ := call["id"].(string); id != "" {
-				if previous := get(key + ":id").String(); previous != "" {
-					if id != previous {
-						return nil, errConflictingToolSnapshot
-					}
-					delete(call, "id")
-				} else {
-					if err := s.reserveMetadata(len(id)); err != nil {
-						return nil, err
-					}
-					get(key + ":id").WriteString(id)
-				}
-			}
-			call["function"] = copyFn
-			owned = append(owned, call)
+			owned = append(owned, part)
 		}
 		if len(owned) > 0 {
 			delta["tool_calls"] = owned
@@ -328,6 +314,7 @@ func (s *chatSemantic) observe(frame map[string]any) error {
 			}
 		}
 		calls, _ := delta["tool_calls"].([]any)
+		choiceIndex := chatIndex(choice["index"])
 		for _, rawCall := range calls {
 			call, ok := rawCall.(map[string]any)
 			if !ok {
@@ -347,7 +334,11 @@ func (s *chatSemantic) observe(frame map[string]any) error {
 				return errAccumulatedTooLarge
 			}
 			s.accumulated += len(args)
-			mergeToolCallDelta(merged, call, s.toolArgs[idx])
+			var name string
+			if fragment, _ := fn["name"].(string); fragment != "" {
+				name = s.toolCursors[toolPosition{choiceIndex, idx}].name.String()
+			}
+			mergeToolCallDelta(merged, call, name, s.toolArgs[idx])
 		}
 	}
 	return nil

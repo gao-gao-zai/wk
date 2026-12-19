@@ -252,12 +252,13 @@ func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[st
 		return
 	}
 	stats := newChatStatsReaderSince(reader, st.start)
+	output := upstream.NewChatOutput(doc, "")
 	st.status = 200
 	if stream {
-		err = upstream.StreamWithOptionsAndID(w, stats, false, "")
+		err = output.Stream(w, stats, false)
 	} else {
 		var response map[string]any
-		response, err = upstream.AggregateWithID(stats, "")
+		response, err = output.Aggregate(stats)
 		if err == nil && reader.Failure == nil {
 			response["model"] = ref.Public
 			writeChatAggregate(w, response)

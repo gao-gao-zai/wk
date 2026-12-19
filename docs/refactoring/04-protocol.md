@@ -95,3 +95,53 @@
 ### 2026-12-17 · 阶段 3 验收
 
 集成版本及完整验证见 [WT-00 阶段 3 验收](00-integration.md#决策与实施记录)。全量 3,709 项及关键竞态 607 项通过，范围覆盖多个专题。上文的待验收表示当时专题树交接状态。未执行生产发布。
+
+### 2026-12-19 · Anthropic Messages 契约重构
+
+基线为远端 main 的 158cec2。目标是让请求转换、Chat 事件聚合与两种响应模式在角色、思考开关、工具标识、参数、结束状态及用量方面一致。现有 RelayKit 可以减少协议代码，但对工具分片、终止、严格模式和会话标识的默认处理与本项目不同。本轮保留自研适配器，将请求、响应和 SSE 编码与 HTTP 入口拆开，继续共用 Chat 推理路径。保留鉴权、上游计量、原始透传、明确不支持的块和已有 EOF 差异，不增加外部依赖。
+
+先扩展 system 文本和请求校验，再统一工具名称拼接与缺失 ID 的处理，最后以 Anthropic 终态确认约束成功换号。WT-00 协调 HTTP 层的确认边界，WT-05 保留原有租约并发检查。通过合成请求对比流式与非流式，覆盖上游失败和客户端写失败、分段 usage、DeepSeek 出站与普通 Chat 回归。单独工作树中实施，回退可直接使用原提交，未涉及数据库或线上配置。
+
+#### 实现与兼容边界
+
+- [HTTP 入口](../../internal/server/anthropic.go) 保留鉴权、特性开关、转换前后的体积限制和图片校验，直接把 [转换结果](../../internal/server/anthropic_request.go) 交给 Chat 分发器。使用 `json.Number` 保留工具 schema 和历史参数中的大整数，避免重复解码时先经过浮点数。CodeArts 准备请求时也保留数字精度。
+- 支持顶层与消息内文本 system 共存，按原顺序转发，工具调用与对应结果之间不能插入 system。仅对 WorkBuddy DeepSeek 下发显式关闭思考。校验工具声明、选择目标、布尔选项和图片编码，WorkBuddy 不能无歧义表示的强制工具名返回 400。旧版 strict 降级开关继续生效。
+- [Chat 聚合](../../internal/upstream/chat_decode.go) 按索引拼接名称增量，重复完整快照去重，冲突快照报错。[非流式响应](../../internal/server/anthropic_response.go) 与 [SSE](../../internal/server/anthropic_stream.go) 共用工具校验，先检查整批 ID 和参数对象，再发出工具块。缺失 ID 时生成可回传标识。分帧 usage 区分字段缺失和显式零，日志使用相同的缓存写入别名。
+- 真正的名称增量即使连续相同也会拼接。若供应商把全名反复放进 `delta` 而非 `message`，仍须在对应供应商入口规范化。中途 system 是兼容扩展，真实模型接受程度需另行验证。
+- [请求测试](../../internal/server/anthropic_request_contract_test.go)、[响应往返](../../internal/server/anthropic_roundtrip_test.go)、[工具增量](../../internal/upstream/chat_tool_name_test.go) 和 [会话切换](../../internal/server/anthropic_affinity_test.go) 使用合成数据。没有原始故障请求体，无法据此断言原请求的全部字段都能被真实上游接受。
+
+#### 隔离验证
+
+2026-12-19 按本次指定使用 `tyy32`，任务 `anth1219-ec1a4cf`，Linux amd64、Go 1.26.10。824 个 Go 文件按相对路径和 LF 内容校验，本地与远端 SHA256 汇总均为 `e311b0a04a2ad19cbaf45db7b42ee3a31a961097b6c8936ff4593138d6ea65e0`。
+
+首轮暴露终端 Flush 失败后误切主号，见 [WT-05](05-storage.md#2026-12-19--anthropic-换号确认边界)。同时遇到 Linux 套接字路径过长、server 在 3 分钟时超时。修复代码后，将 lifecycle 的控制套接字用例单独放到同盘短路径，其余用例使用真实目录。server 与 groups 按测试清单分别分为 8 组与 3 组。最终分组覆盖 44 个 Go 包，41 包通过，3 包没有测试。server 顶层 857 项通过，8 项按环境条件跳过，groups 顶层 45 项通过。未提供外部 PostgreSQL 测试库或真实上游凭据，未验证相应集成场景。
+
+`go vet ./...` 通过，改动的 15 个 Go 文件 `gofmt -l` 无输出。`go test -race -count=1 -timeout=240s ./internal/server ./internal/upstream -run 'Anthropic|TestChatToolName|TestUnified|TestAggregate|TestMergeUsage|TestConvertedChat|TestChatStickySwitch'` 通过。合成的 `deepseek-v4.1-flash` 请求经 `/v1/messages` 返回 200，模拟上游收到了原顺序的 system、显式关闭思考和精确的 64 位枚举值。
+
+### 2026-12-19 · 复审修复计划
+
+以 `158cec2` 上的首次重构补丁为对照。八项问题涉及计量、工具事件、Responses 输出及会话交付。优先在 Chat 规范化处处理重复名称、分片和调用 ID 冲突，避免在各编码器重复猜测。相同名称片段与重复全名可能无法仅靠增量区分，完整快照优先，按实际测试确定无快照时的兼容策略。Responses 以完整名称发出工具项，保证历史、开始与完成事件一致。Messages 校验终态和工具的对应关系。统计独立处理未命中与创建量，兼容等值数字写法，保留费用。先补针对复审样例的断言，再验证两种输出、其他协议、并发与失败路径，修后复审。无需迁移配置或数据库，可恢复首轮补丁。
+
+#### 复审追加约束
+
+重复片段也可能是更长声明名的前缀，按已声明工具的前缀匹配。另一个边界是同一 choice 不同索引复用非空 ID，可能导致多个工具结果无法配对。在共享事件层拒绝冲突。原 `TestUnifiedChatMetadataAndEmptyIndexesAreBounded/tool_ids` 用相同长 ID 填充所有索引，会提前命中冲突检查。为保留原大小边界断言，测试数据改用不同的等长 ID，另设独立的冲突测试。
+
+同样的重复 ID 出现在 `TestAggregateCompletedParallelAndLegacyTools` 的两个并行调用中，首轮回归因此失败。此用例的目的在于检查正常并行调用的聚合和旧版函数调用，改为每个索引一个稳定 ID，并增加名称和参数匹配断言。冲突输入仍由 `TestChatToolNameDuplicateIDAcrossIndexes` 覆盖，两种模式均需失败。
+
+#### 二次修复与复核
+
+- [工具增量](../../internal/upstream/chat_tool.go) 按 choice 和索引记录首个非空调用 ID。拒绝变更 ID 或同一 choice 内多个索引复用 ID。WorkBuddy、Raccoon、CodeArts 在聚合和规范化流中共用 `ChatOutput`。原始透传仍原样输出。
+- 对重复名称，优先考虑已声明的完整名。只有双写结果是已声明名或其前缀时才按对应片段继续拼接。没有明确声明时，伴随参数或 ID 的同名增量通常按重复元数据处理，已有参数之后单独到达的名称后缀继续拼接。若完整快照证实先前去重的片段实际属于名称，可补齐该后缀，其他冲突报错。仅靠相同的输入字节无法总是推断提供方意图，尤其在两个候选名均已声明又无快照时。补测 `go`、`go`、`_tool` 及带完整快照的并行调用。
+- [Responses 流](../../internal/server/responses_stream.go) 按首次出现顺序分配输出项。工具和随后首次出现的输出项延后到结束原因到达再发布，已发布的文字和推理可继续流式输出。每项保留一个待发操作，复用现有缓冲，避免保存每个事件。测试检查新增事件、完成事件、实际参数、续写历史和失败中断。
+- [统计](../../internal/server/logging.go) 和 [用量合并](../../internal/upstream/usage.go) 支持等值整数写法，记录原始输出预算，缓存写入与未命中分别累计。创建量显式为零时也不采用未命中值。复核后补齐桌面观测的嵌套写入字段。计数溢出时只忽略异常用量，保留同帧正文、费用和错误，非用量字段数值溢出会终止规范化。
+- `tyy32` 复用首轮审查的三个观察样例。`10.0` 保留费用 0.25 和 100 输入、4 输出。两种模式均保留普通输入 30、缓存写入 20。Messages 日志上限 100。分片与重复名称的 Messages 和 Responses 均为 `lookup`。同一索引变更 ID 返回 502 或流错误。空工具终态与同步刷新失败保留原号。以上均为合成测试，未调用真实供应商。
+
+#### 二次验收
+
+`tyy32` 的 `anth-fix8-1219-bca9` 任务以 `158cec2` 加本地改动验证。服务端、分组包按顶层清单分为 8 组与 3 组，lifecycle 控制套接字另用短路径。原并行工具测试使用相同 ID，导致 upstream 正常与竞态检查首次失败。更正测试数据后复跑 upstream 完整包、定向竞态和全量静态检查，均通过。最终副本与前一份被测副本仅 `internal/upstream/sse_completion_test.go` 不同。分组汇总 41 个有测试的包通过，3 个包无测试。server 862 项通过、8 项跳过，groups 45 项通过。没有连接外部 PostgreSQL 或真实供应商，相关集成路径未验证。
+
+最终 827 个 Go 文件按相对路径和 LF 内容核对一致，SHA256 汇总 `95fad776d870b778b1747b3139c44d26e1104280c787229d66f6ce2bec0424b8`。变动 Go 文件 `gofmt -l` 无输出，`go vet ./...` 通过。定向竞态命令如下。
+
+```sh
+go test -race -count=1 -timeout=300s ./internal/server ./internal/upstream -run 'DesktopObservation|Anthropic|ChatToolName|UnifiedChat|Aggregate|MergeUsage|ChatStats|CacheUsage|CreditUsage|Responses.*(Stream|Tool)|ChatStickySwitch|ConvertedChat'
+```

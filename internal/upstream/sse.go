@@ -52,7 +52,7 @@ func readBoundedLine(br *bufio.Reader, max int) (string, error) {
 
 // Aggregate 读取完整 SSE 流，聚合 delta.content 为单个 OpenAI chat.completion 响应。
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
-// tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
+// tool_calls 按 index 合并，函数名和参数均可分片到达。
 func Aggregate(r io.Reader) (map[string]any, error) {
 	return AggregateWithID(r, "")
 }
@@ -60,8 +60,25 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 // AggregateWithID aggregates an upstream stream and uses fallbackID only when
 // WorkBuddy did not include an identifier in any SSE frame.
 func AggregateWithID(r io.Reader, fallbackID string) (map[string]any, error) {
+	return ChatOutput{fallbackID: fallbackID}.Aggregate(r)
+}
+
+// ChatOutput carries request-scoped hints for ambiguous tool-name deltas.
+// Both encoders interpret the same wire events. Raw passthrough bypasses them.
+type ChatOutput struct {
+	fallbackID string
+	tools      []any
+}
+
+func NewChatOutput(doc map[string]any, fallbackID string) ChatOutput {
+	tools, _ := doc["tools"].([]any)
+	return ChatOutput{fallbackID: fallbackID, tools: tools}
+}
+
+func (o ChatOutput) Aggregate(r io.Reader) (map[string]any, error) {
+	fallbackID := o.fallbackID
 	decoder := newChatDecoder(r)
-	state := newChatSemantic()
+	state := newChatSemantic(o.tools)
 	gotDone := false
 	for {
 		line := decoder.next()
@@ -114,9 +131,8 @@ func contentText(value any) string {
 	return ""
 }
 
-// mergeToolCallDelta 把流式 tool_call 片段合并到累计对象：
-// id/type/function.name 直覆盖（后续分片通常缺省），function.arguments 拼接。
-func mergeToolCallDelta(merged, delta map[string]any, arguments *strings.Builder) {
+// mergeToolCallDelta 合并工具元数据和参数。name 来自规范化阶段的累计名称。
+func mergeToolCallDelta(merged, delta map[string]any, name string, arguments *strings.Builder) {
 	if v, ok := delta["id"].(string); ok && v != "" {
 		merged["id"] = v
 	}
@@ -132,8 +148,8 @@ func mergeToolCallDelta(merged, delta map[string]any, arguments *strings.Builder
 		mf = map[string]any{}
 		merged["function"] = mf
 	}
-	if v, ok := df["name"].(string); ok && v != "" {
-		mf["name"] = v
+	if name != "" {
+		mf["name"] = name
 	}
 	if v, ok := df["arguments"].(string); ok && v != "" {
 		arguments.WriteString(v)
@@ -299,10 +315,7 @@ func StreamWithOptions(w http.ResponseWriter, r io.Reader, passthrough bool) err
 // StreamWithOptionsAndID behaves like StreamWithOptions and uses fallbackID
 // only for normalized frames that do not carry their own WorkBuddy ID.
 func StreamWithOptionsAndID(w http.ResponseWriter, r io.Reader, passthrough bool, fallbackID string) error {
-	if passthrough {
-		return StreamRaw(w, r)
-	}
-	return streamNormalizedWithID(w, r, fallbackID)
+	return ChatOutput{fallbackID: fallbackID}.Stream(w, r, passthrough)
 }
 
 // StreamRaw copies upstream SSE bytes without changing frames or sentinels.
@@ -325,10 +338,14 @@ func StreamRaw(w http.ResponseWriter, r io.Reader) error {
 // streamNormalized forwards upstream SSE frame-by-frame after normalizing it
 // to the OpenAI-compatible shape.
 func streamNormalized(w http.ResponseWriter, r io.Reader) error {
-	return streamNormalizedWithID(w, r, "")
+	return ChatOutput{}.Stream(w, r, false)
 }
 
-func streamNormalizedWithID(w http.ResponseWriter, r io.Reader, fallbackID string) error {
+func (o ChatOutput) Stream(w http.ResponseWriter, r io.Reader, passthrough bool) error {
+	if passthrough {
+		return StreamRaw(w, r)
+	}
+	fallbackID := o.fallbackID
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -356,7 +373,7 @@ func streamNormalizedWithID(w http.ResponseWriter, r io.Reader, fallbackID strin
 		}
 		return deliver(ChatEvent{Kind: ChatFailure, Frame: map[string]any{"error": e}})
 	}
-	state := newChatSemantic()
+	state := newChatSemantic(o.tools)
 	// Successful stream frames carry usage directly to their encoder. Only the
 	// aggregate consumer retains a merged copy in the common semantic state.
 	state.collectUsage = false

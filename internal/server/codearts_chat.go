@@ -124,12 +124,13 @@ func (h *Handler) codeArtsChat(w http.ResponseWriter, r *http.Request, original 
 		_ = lease.ReportFailure(attemptCtx, failure)
 	}}
 	stats := newChatStatsReaderSince(reader, st.start)
+	output := upstream.NewChatOutput(doc, "")
 	if stream {
 		st.status = 200
-		err = upstream.StreamWithOptionsAndID(w, stats, false, "")
+		err = output.Stream(w, stats, false)
 	} else {
 		var response map[string]any
-		response, err = upstream.AggregateWithID(stats, "")
+		response, err = output.Aggregate(stats)
 		if err == nil {
 			st.status = 200
 			response["model"] = model.Public

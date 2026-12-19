@@ -61,8 +61,9 @@ func (r DesktopChatResult) ObserveEvents(events []DesktopEvent) []DesktopEvent {
 				}
 			}
 			for field, paths := range map[string][][]string{
-				"cachedTokens":      {{"prompt_tokens_details", "cached_tokens"}, {"input_tokens_details", "cached_tokens"}},
-				"cachedWriteTokens": {{"input_tokens_details", "cache_creation_input_tokens"}, {"input_tokens_details", "cache_write_tokens"}},
+				"cachedTokens": {{"prompt_tokens_details", "cached_tokens"}, {"input_tokens_details", "cached_tokens"}},
+				"cachedWriteTokens": {{"input_tokens_details", "cache_creation_input_tokens"}, {"input_tokens_details", "cache_write_tokens"},
+					{"prompt_tokens_details", "cache_creation_input_tokens"}, {"prompt_tokens_details", "cache_write_tokens"}},
 			} {
 				if _, exists := ev[field]; exists {
 					continue

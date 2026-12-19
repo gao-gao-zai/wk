@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -415,7 +416,7 @@ func TestUnifiedChatMetadataAndEmptyIndexesAreBounded(t *testing.T) {
 				for i := 0; i < 130; i++ {
 					call := map[string]any{"index": 0, "function": map[string]any{"name": strings.Repeat("n", 64<<10), "arguments": ""}}
 					if kind == "tool_ids" {
-						call = map[string]any{"index": i, "id": strings.Repeat("i", 64<<10), "function": map[string]any{"arguments": ""}}
+						call = map[string]any{"index": i, "id": fmt.Sprintf("%08d", i) + strings.Repeat("i", (64<<10)-8), "function": map[string]any{"arguments": ""}}
 					}
 					wire.WriteString(completionFrame(t, map[string]any{"delta": map[string]any{"tool_calls": []any{call}}}))
 				}
@@ -441,5 +442,39 @@ func TestUnifiedChatMetadataAndEmptyIndexesAreBounded(t *testing.T) {
 				t.Fatalf("metadata limit became success: %v", failure)
 			}
 		})
+	}
+}
+
+func TestUnifiedChatOverflowingUsageKeepsFrame(t *testing.T) {
+	const tail = "\n\ndata: " + `{"choices":[{"delta":{"content":"last"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"
+	for _, tc := range []struct {
+		event string
+		fail  bool
+	}{
+		{`"choices":[{"delta":{"content":"first"}}]`, false},
+		{`"error":{"message":"failed"}`, true},
+		{`"code":11128,"msg":"failed"`, true},
+		{`"choices":[{"index":1e400,"delta":{"content":"bad"}}]`, true},
+	} {
+		wire := "data: {" + tc.event + `,"usage":{"prompt_tokens":1e400,"credit":0.25}}` + tail
+		result, aggErr := Aggregate(strings.NewReader(wire))
+		sink := &unifiedEventWriter{}
+		streamErr := Stream(sink, strings.NewReader(wire))
+		if (aggErr != nil) != tc.fail || (streamErr != nil) != tc.fail {
+			t.Fatalf("%s: %v %v", tc.event, aggErr, streamErr)
+		}
+		if tc.fail {
+			if len(sink.events) < 1 || sink.events[0].Kind != ChatFailure {
+				t.Fatalf("error frame lost: %v", sink.events)
+			}
+		} else {
+			if unifiedMessage(result)["content"] != "firstlast" || result["usage"].(map[string]any)["credit"] != 0.25 {
+				t.Fatalf("lost frame %v", result)
+			}
+			raw := unifiedCollectedWire(t, sink.events)
+			if !strings.Contains(raw, "first") || strings.Contains(raw, "1e400") {
+				t.Fatalf("stream %s", raw)
+			}
+		}
 	}
 }

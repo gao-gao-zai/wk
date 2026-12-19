@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -291,12 +292,7 @@ func parseRequestMetadataDoc(obj map[string]any) (string, int) {
 	if model == "" {
 		model = "-"
 	}
-	tokens := 0
-	for _, key := range []string{"max_completion_tokens", "max_output_tokens", "max_tokens"} {
-		if v, ok := obj[key].(float64); ok {
-			tokens = maxInts(tokens, int(v))
-		}
-	}
+	tokens, _ := maxUsageCount(obj, "max_completion_tokens", "max_output_tokens", "max_tokens")
 	return model, tokens
 }
 
@@ -471,29 +467,30 @@ func metricsSnapshot() map[string]any {
 // 并记录首个 data 帧的 TTFB；原始字节原样返回给下游透传。
 // 注意：不做 rune 估算，token 数一律采信上游 usage。
 type chatStatsReader struct {
-	cacheKnown     bool
-	r              io.Reader
-	start          time.Time
-	ttfb           time.Duration
-	seen           bool // 已见过首个 data 帧（TTFB 只记一次）
-	finished       bool // logical terminal reached; buffered bytes must not change usage
-	sawSentinel    bool
-	sawChoice      bool
-	unparsedFrame  bool
-	hasOutputUsage bool
-	hasUsage       bool // 末帧是否带 usage
-	tokens         int
-	inputTokens    int
-	totalTokens    int
-	cacheRead      int
-	cacheWrite     int
-	toolCalls      int
-	credits        float64
-	hasCredits     bool
-	responseID     string
-	toolCallIDs    map[string]struct{}
-	line           []byte // bounded observation only; never delays forwarding bytes
-	overlong       bool
+	cacheKnown       bool
+	r                io.Reader
+	start            time.Time
+	ttfb             time.Duration
+	seen             bool // 已见过首个 data 帧（TTFB 只记一次）
+	finished         bool // logical terminal reached; buffered bytes must not change usage
+	sawSentinel      bool
+	sawChoice        bool
+	unparsedFrame    bool
+	hasOutputUsage   bool
+	hasUsage         bool // 末帧是否带 usage
+	tokens           int
+	inputTokens      int
+	totalTokens      int
+	cacheRead        int
+	cacheWrite       int
+	hasCacheCreation bool
+	toolCalls        int
+	credits          float64
+	hasCredits       bool
+	responseID       string
+	toolCallIDs      map[string]struct{}
+	line             []byte // bounded observation only; never delays forwarding bytes
+	overlong         bool
 }
 
 // Match the normalized SSE frame limit; raw passthrough still preserves larger
@@ -539,12 +536,8 @@ func (s *chatStatsReader) parseSSELine(line string) {
 			s.ttfb = time.Nanosecond
 		}
 	}
-	// Decode each SSE payload once with a typed struct. The map-based decode
-	// allocated hundreds of interface boxes per frame for token-heavy streams;
-	// the struct decode keeps the same field precedence without any boxing.
-	// usage 的别名很多（prompt/input、completion/output、各家 cache 命名），
-	// 全部列入同一个 struct，缺字段解码为零值，语义与旧 map 版一致
-	// （各口径仍取 max）。json.RawMessage 不需要的字段直接不解码。
+	// Keep the typed decode for ordinary content frames. Decode optional
+	// usage separately so bad counters cannot hide a terminal error.
 	var chunk sseStatsChunk
 	if json.Unmarshal([]byte(payload), &chunk) != nil {
 		// A malformed stats field can mask an upstream error in raw mode.
@@ -561,10 +554,6 @@ func (s *chatStatsReader) parseSSELine(line string) {
 			chunk.RecordID, chunk.RecordIDCamel, chunk.RecordIDUpper,
 			chunk.ID)
 	}
-	if credits, ok := chunk.creditUsage(); ok {
-		s.credits = credits
-		s.hasCredits = true
-	}
 	if len(chunk.Choices) > 0 {
 		s.sawChoice = true
 		if s.toolCallIDs == nil {
@@ -580,33 +569,43 @@ func (s *chatStatsReader) parseSSELine(line string) {
 			}
 		}
 	}
-	usage := chunk.Usage
-	if usage.empty() {
+	usage := chunk.usageFields()
+	if len(usage) == 0 {
 		return
 	}
-	if usage.hasInput || usage.hasOutput || usage.hasTotal {
+	if credits, ok := creditIn(usage); ok {
+		s.credits = credits
+		s.hasCredits = true
+	}
+	input, hasInput := maxUsageCount(usage, "prompt_tokens", "input_tokens")
+	output, hasOutput := maxUsageCount(usage, "completion_tokens", "output_tokens")
+	total, hasTotal := upstream.UsageTokenCount(usage["total_tokens"])
+	if hasInput || hasOutput || hasTotal {
 		s.hasUsage = true
 	}
-	if usage.hasOutput {
+	if hasOutput {
 		s.hasOutputUsage = true
-		s.tokens = maxInts(usage.CompletionTokens, usage.OutputTokens)
+		s.tokens = output
 	}
-	if usage.hasInput {
-		s.inputTokens = maxInts(usage.PromptTokens, usage.InputTokens)
+	if hasInput {
+		s.inputTokens = input
 	}
-	if usage.hasTotal {
-		s.totalTokens = usage.TotalTokens
-	} else if usage.hasInput || usage.hasOutput {
+	if hasTotal {
+		s.totalTokens = total
+	} else if hasInput || hasOutput {
 		s.totalTokens = s.inputTokens + s.tokens
 	}
-	if usage.hasRead {
+	read, hasRead, created, hasCreation := cacheUsageCounts(usage)
+	if hasRead {
 		s.cacheKnown = true
-		s.cacheRead = maxInts(usage.PromptCacheHitTokens, usage.CacheReadInputTokens, usage.PromptTokensDetails.CachedTokens, usage.InputTokensDetails.CachedTokens)
+		s.cacheRead = read
 	}
-	if usage.hasWrite {
-		s.cacheWrite = maxInts(usage.PromptCacheMissTokens, usage.CacheCreationInputTokens, usage.InputTokensDetails.CacheCreationInputTokens, usage.InputTokensDetails.CacheWriteTokens)
+	if hasCreation {
+		s.hasCacheCreation = true
+		s.cacheWrite = created
+	} else if miss, ok := upstream.UsageTokenCount(usage["prompt_cache_miss_tokens"]); ok && !s.hasCacheCreation {
+		s.cacheWrite = miss
 	}
-
 }
 
 // sseStatsChunk 是统计层对单帧 SSE payload 的 typed 解码目标。只列统计
@@ -629,141 +628,49 @@ type sseStatsChunk struct {
 			} `json:"tool_calls"`
 		} `json:"delta"`
 	} `json:"choices"`
-	Usage sseStatsUsage `json:"usage"`
+	Usage json.RawMessage `json:"usage"`
 }
 
-// sseStatsUsage 覆盖上游/兼容层用过的全部 token 计数字段命名。
-// nested details 与平级字段并存时取 max（对齐旧 map 实现的 maxInts 口径）。
-type sseStatsUsage struct {
-	hasInput, hasOutput, hasTotal, hasRead, hasWrite bool
-	PromptTokens                                     int `json:"prompt_tokens"`
-	InputTokens                                      int `json:"input_tokens"`
-	CompletionTokens                                 int `json:"completion_tokens"`
-	OutputTokens                                     int `json:"output_tokens"`
-	TotalTokens                                      int `json:"total_tokens"`
-
-	PromptCacheHitTokens     int `json:"prompt_cache_hit_tokens"`
-	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-	PromptCacheMissTokens    int `json:"prompt_cache_miss_tokens"`
-	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-
-	PromptTokensDetails struct {
-		CachedTokens int `json:"cached_tokens"`
-	} `json:"prompt_tokens_details"`
-	InputTokensDetails struct {
-		CachedTokens             int `json:"cached_tokens"`
-		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-		CacheWriteTokens         int `json:"cache_write_tokens"`
-	} `json:"input_tokens_details"`
-
-	// credit 裸名优先（WorkBuddy 真实字段），长名兜底（兼容层/参考实现）。
-	// 用 *float64 而非裸 float64：credit=0 是合法观测（费用舍入到 0），
-	// 必须与"字段缺失"（nil）区分，语义对齐 map 版 extractCreditUsage 的
-	// 键序契约（见 credit_field_test.go）。
-	Credit           *float64 `json:"credit"`
-	CreditsConsumed  *float64 `json:"credits_consumed"`
-	CreditConsumed   *float64 `json:"credit_consumed"`
-	CreditsUsed      *float64 `json:"credits_used"`
-	CreditUsed       *float64 `json:"credit_used"`
-	UsedCredits      *float64 `json:"used_credits"`
-	ConsumedCredits  *float64 `json:"consumed_credits"`
-	CostCredits      *float64 `json:"cost_credits"`
-	BillableCredits  *float64 `json:"billable_credits"`
-	CreditCost       *float64 `json:"credit_cost"`
-	CreditsConsumedC *float64 `json:"creditsConsumed"`
-	CreditConsumedC  *float64 `json:"creditConsumed"`
-	CreditsUsedC     *float64 `json:"creditsUsed"`
-	CreditUsedC      *float64 `json:"creditUsed"`
-	UsedCreditsC     *float64 `json:"usedCredits"`
-	ConsumedCreditsC *float64 `json:"consumedCredits"`
-	CostCreditsC     *float64 `json:"costCredits"`
-	BillableCreditsC *float64 `json:"billableCredits"`
-	CreditCostC      *float64 `json:"creditCost"`
+func (c sseStatsChunk) usageFields() map[string]any {
+	if len(c.Usage) == 0 || c.Usage[0] != '{' {
+		return nil
+	}
+	var usage map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(c.Usage))
+	decoder.UseNumber()
+	if decoder.Decode(&usage) != nil {
+		return nil
+	}
+	return usage
 }
 
-// Presence is separate from numeric value: zero is a valid cache observation.
-func (u *sseStatsUsage) UnmarshalJSON(data []byte) error {
-	type plain sseStatsUsage
-	var value plain
-	if err := json.Unmarshal(data, &value); err != nil {
-		return err
-	}
-	*u = sseStatsUsage(value)
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	has := func(keys ...string) bool {
-		for _, k := range keys {
-			if v := raw[k]; len(v) > 0 && string(v) != "null" {
-				return true
-			}
-		}
-		return false
-	}
-	nested := func(key string, keys ...string) bool {
-		var details map[string]json.RawMessage
-		if json.Unmarshal(raw[key], &details) != nil {
-			return false
-		}
-		for _, k := range keys {
-			if v := details[k]; len(v) > 0 && string(v) != "null" {
-				return true
-			}
-		}
-		return false
-	}
-	u.hasInput = has("prompt_tokens", "input_tokens")
-	u.hasOutput = has("completion_tokens", "output_tokens")
-	u.hasTotal = has("total_tokens")
-	u.hasRead = has("prompt_cache_hit_tokens", "cache_read_input_tokens") || nested("prompt_tokens_details", "cached_tokens") || nested("input_tokens_details", "cached_tokens")
-	u.hasWrite = has("prompt_cache_miss_tokens", "cache_creation_input_tokens") || nested("input_tokens_details", "cache_creation_input_tokens", "cache_write_tokens")
-	return nil
+func (c sseStatsChunk) creditUsage() (float64, bool) {
+	return creditIn(c.usageFields())
 }
 
 func (s *chatStatsReader) CacheUsageKnown() bool { return s.cacheKnown }
 
 func cacheUsagePresent(resp map[string]any) bool {
-	u, ok := resp["usage"].(map[string]any)
-	if !ok {
-		return false
-	}
-	for _, k := range []string{"prompt_cache_hit_tokens", "cache_read_input_tokens"} {
-		if _, ok := usageInt(u[k]); ok {
-			return true
-		}
-	}
-	for _, k := range []string{"prompt_tokens_details", "input_tokens_details"} {
-		if d, ok := u[k].(map[string]any); ok {
-			if _, ok := usageInt(d["cached_tokens"]); ok {
-				return true
-			}
-		}
-	}
-	return false
+	usage, _ := resp["usage"].(map[string]any)
+	_, hasRead, _, _ := cacheUsageCounts(usage)
+	return hasRead
 }
 
-func (u sseStatsUsage) empty() bool {
-	return u == sseStatsUsage{}
-}
-
-// creditUsage 提取本帧携带的真实费用，键序与 map 版 extractCreditUsage 的
-// 契约一致：裸名 "credit" 最优先，其后长名（snake/camel 同序）；nil（字段
-// 缺失）与负值/非法值一律跳过继续向后。credit=0 合法（ok=true）。
-func (c sseStatsChunk) creditUsage() (float64, bool) {
-	u := c.Usage
-	for _, p := range []*float64{
-		u.Credit,
-		u.CreditsConsumed, u.CreditConsumed, u.CreditsUsed, u.CreditUsed,
-		u.UsedCredits, u.ConsumedCredits, u.CostCredits, u.BillableCredits, u.CreditCost,
-		u.CreditsConsumedC, u.CreditConsumedC, u.CreditsUsedC, u.CreditUsedC,
-		u.UsedCreditsC, u.ConsumedCreditsC, u.CostCreditsC, u.BillableCreditsC, u.CreditCostC,
-	} {
-		if p != nil && validCreditValue(*p) {
-			return *p, true
+// Keep cache creation separate from the broader miss count. The request log
+// falls back to misses only when the upstream never supplied a creation count.
+func cacheUsageCounts(usage map[string]any) (read int, hasRead bool, created int, hasCreation bool) {
+	read, hasRead = maxUsageCount(usage, "prompt_cache_hit_tokens", "cache_read_input_tokens")
+	created, hasCreation = upstream.UsageTokenCount(usage["cache_creation_input_tokens"])
+	for _, key := range []string{"prompt_tokens_details", "input_tokens_details"} {
+		details, _ := usage[key].(map[string]any)
+		if count, ok := upstream.UsageTokenCount(details["cached_tokens"]); ok {
+			read, hasRead = maxInts(read, count), true
+		}
+		if count, ok := maxUsageCount(details, "cache_creation_input_tokens", "cache_write_tokens"); ok {
+			created, hasCreation = maxInts(created, count), true
 		}
 	}
-	return 0, false
+	return
 }
 
 // Read 返回原始数据，同时解析统计 TTFB/token。
@@ -812,7 +719,7 @@ func parseRequestedOutputTokens(body []byte) int {
 		return 0
 	}
 	for _, key := range []string{"max_completion_tokens", "max_output_tokens", "max_tokens"} {
-		if value, ok := usageInt(obj[key]); ok && value > 0 {
+		if value, ok := upstream.UsageTokenCount(obj[key]); ok && value > 0 {
 			return value
 		}
 	}
@@ -826,7 +733,7 @@ func completionTokens(resp map[string]any) int {
 		return -1
 	}
 	for _, key := range []string{"completion_tokens", "output_tokens"} {
-		if value, ok := usageInt(u[key]); ok {
+		if value, ok := upstream.UsageTokenCount(u[key]); ok {
 			return value
 		}
 	}
@@ -842,49 +749,21 @@ func usageStats(resp map[string]any, s *chatStat) {
 	if !ok {
 		return
 	}
-	for _, key := range []string{"prompt_tokens", "input_tokens"} {
-		if value, ok := usageInt(u[key]); ok {
-			s.inputTokens = maxInts(s.inputTokens, value)
-		}
+	if input, ok := maxUsageCount(u, "prompt_tokens", "input_tokens"); ok {
+		s.inputTokens = maxInts(s.inputTokens, input)
 	}
-	for _, key := range []string{"completion_tokens", "output_tokens"} {
-		if value, ok := usageInt(u[key]); ok {
-			s.toks = maxInts(maxInt(s.toks, 0), value)
-		}
+	if output, ok := maxUsageCount(u, "completion_tokens", "output_tokens"); ok {
+		s.toks = maxInts(s.toks, output)
 	}
-	if value, ok := usageInt(u["total_tokens"]); ok {
+	if value, ok := upstream.UsageTokenCount(u["total_tokens"]); ok {
 		s.totalTokens = value
 	}
 	if s.totalTokens == 0 && (s.inputTokens > 0 || s.toks > 0) {
 		s.totalTokens = s.inputTokens + maxInt(s.toks, 0)
 	}
-	cacheRead := 0
-	for _, key := range []string{"prompt_cache_hit_tokens", "cache_read_input_tokens"} {
-		if v, ok := usageInt(u[key]); ok {
-			cacheRead = maxInts(cacheRead, v)
-		}
-	}
-	cacheWrite := 0
-	for _, key := range []string{"prompt_cache_miss_tokens", "cache_creation_input_tokens"} {
-		if v, ok := usageInt(u[key]); ok {
-			cacheWrite = maxInts(cacheWrite, v)
-		}
-	}
-	// Responses API and several OpenAI-compatible providers expose cache usage
-	// in nested *_tokens_details objects rather than flat fields.
-	for _, key := range []string{"prompt_tokens_details", "input_tokens_details"} {
-		if details, ok := u[key].(map[string]any); ok {
-			if v, ok := usageInt(details["cached_tokens"]); ok {
-				cacheRead = maxInts(cacheRead, v)
-			}
-		}
-	}
-	if details, ok := u["input_tokens_details"].(map[string]any); ok {
-		for _, key := range []string{"cache_creation_input_tokens", "cache_write_tokens"} {
-			if v, ok := usageInt(details[key]); ok {
-				cacheWrite = maxInts(cacheWrite, v)
-			}
-		}
+	cacheRead, _, cacheWrite, hasCreation := cacheUsageCounts(u)
+	if !hasCreation {
+		cacheWrite, _ = upstream.UsageTokenCount(u["prompt_cache_miss_tokens"])
 	}
 	s.cacheRead = cacheRead
 	s.cacheWrite = cacheWrite
@@ -900,7 +779,20 @@ func usageStats(resp map[string]any, s *chatStat) {
 }
 
 func extractCreditUsage(resp map[string]any) (float64, bool) {
-	if resp == nil {
+	if credit, ok := creditIn(resp); ok {
+		return credit, true
+	}
+	for _, containerKey := range []string{"usage", "billing", "bill", "meter", "metrics", "meta", "metadata"} {
+		container, _ := resp[containerKey].(map[string]any)
+		if credit, ok := creditIn(container); ok {
+			return credit, true
+		}
+	}
+	return 0, false
+}
+
+func creditIn(fields map[string]any) (float64, bool) {
+	if len(fields) == 0 {
 		return 0, false
 	}
 	// 首位是裸名 "credit"：这是 WorkBuddy 上游**实际**使用的字段
@@ -913,19 +805,8 @@ func extractCreditUsage(resp map[string]any) (float64, bool) {
 		"creditsConsumed", "creditConsumed", "creditsUsed", "creditUsed", "usedCredits", "consumedCredits", "costCredits", "billableCredits", "creditCost",
 	}
 	for _, key := range creditKeys {
-		if value, ok := numberFloat(resp[key]); ok && validCreditValue(value) {
+		if value, ok := numberFloat(fields[key]); ok && validCreditValue(value) {
 			return value, true
-		}
-	}
-	for _, containerKey := range []string{"usage", "billing", "bill", "meter", "metrics", "meta", "metadata"} {
-		container, ok := resp[containerKey].(map[string]any)
-		if !ok {
-			continue
-		}
-		for _, key := range creditKeys {
-			if value, ok := numberFloat(container[key]); ok && validCreditValue(value) {
-				return value, true
-			}
 		}
 	}
 	return 0, false
@@ -935,22 +816,13 @@ func validCreditValue(value float64) bool {
 	return value >= 0 && !math.IsInf(value, 0) && !math.IsNaN(value)
 }
 
-func usageInt(v any) (int, bool) {
-	switch n := v.(type) {
-	case float64:
-		return int(n), true
-	case float32:
-		return int(n), true
-	case int:
-		return n, true
-	case int64:
-		return int(n), true
-	case json.Number:
-		i, err := n.Int64()
-		return int(i), err == nil
-	default:
-		return 0, false
+func maxUsageCount(fields map[string]any, keys ...string) (largest int, present bool) {
+	for _, key := range keys {
+		if value, ok := upstream.UsageTokenCount(fields[key]); ok {
+			largest, present = maxInts(largest, value), true
+		}
 	}
+	return
 }
 
 func numberFloat(v any) (float64, bool) {

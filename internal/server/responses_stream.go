@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,16 +26,19 @@ type responsesStreamWriter struct {
 	finish          string
 	outputText      strings.Builder
 	textStarted     bool
+	textAdded       bool
 	textIndex       int
 	// reasoning：上游 reasoning_content 的思考流状态。started/index 与
 	// 正文 text 分开管理——思考通常先于正文出现，两条 item 独立计数
 	// output_index，谁先出现谁占小序号（与 Responses API 语义一致）。
 	reasoningText    strings.Builder
 	reasoningStarted bool
+	reasoningAdded   bool
 	reasoningIndex   int
 	nextIndex        int
 	usage            map[string]any
 	calls            map[int]*responseStreamCall
+	pendingOutput    []func() error
 	onComplete       func(string, map[string]any) error
 	// seq 是 SSE 事件的单调递增序号（sequence_number）。OpenAI Responses
 	// 规范要求每个事件携带；移植自 responses-proxy 的 next_sequence_number。
@@ -42,12 +46,11 @@ type responsesStreamWriter struct {
 }
 
 type responseStreamCall struct {
-	index       int
-	id          string
-	name        string
-	args        strings.Builder
-	added       bool
-	emittedArgs int
+	index int
+	id    string
+	name  strings.Builder
+	args  strings.Builder
+	added bool
 }
 
 func (w *responsesStreamWriter) Header() http.Header { return w.header }
@@ -114,17 +117,7 @@ func (w *responsesStreamWriter) WriteChatEvent(event upstream.ChatEvent) error {
 	chunk := event.Frame
 	if rawErr, ok := chunk["error"]; ok {
 		w.ensureID(chunk)
-		w.completed = true
-		if err := w.emit("response.failed", map[string]any{"type": "response.failed", "response": map[string]any{"id": w.id, "object": "response", "status": "failed", "error": rawErr}}); err != nil {
-			return err
-		}
-		if _, err := io.WriteString(w.dst, "data: [DONE]\n\n"); err != nil {
-			return err
-		}
-		if f, ok := w.dst.(http.Flusher); ok {
-			f.Flush()
-		}
-		return nil
+		return w.fail(rawErr)
 	}
 	if err := w.ensureCreated(chunk); err != nil {
 		return err
@@ -133,78 +126,142 @@ func (w *responsesStreamWriter) WriteChatEvent(event upstream.ChatEvent) error {
 		w.usage = upstream.MergeUsage(w.usage, usage)
 	}
 	if choices, ok := chunk["choices"].([]any); ok && len(choices) > 0 {
-		if c, ok := choices[0].(map[string]any); ok {
-			if finish, ok := c["finish_reason"].(string); ok && finish != "" {
-				w.finish = finish
+		if choice, ok := choices[0].(map[string]any); ok {
+			return w.writeChoice(choice)
+		}
+	}
+	return nil
+}
+
+func (w *responsesStreamWriter) writeChoice(choice map[string]any) error {
+	delta, _ := choice["delta"].(map[string]any)
+	if text, _ := delta["content"].(string); text != "" {
+		if err := w.startTextOutput(); err != nil {
+			return err
+		}
+		w.outputText.WriteString(text)
+		if w.textAdded {
+			if err := w.emitTextDelta(text); err != nil {
+				return err
 			}
-			if d, ok := c["delta"].(map[string]any); ok {
-				if text, ok := d["content"].(string); ok && text != "" {
-					if err := w.startTextOutput(); err != nil {
-						return err
-					}
-					w.outputText.WriteString(text)
-					if err := w.emit("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "response_id": w.id, "item_id": w.id + "-item", "output_index": w.textIndex, "content_index": 0, "delta": text}); err != nil {
-						return err
-					}
-				}
-				if text, ok := d["reasoning_content"].(string); ok && text != "" {
-					if err := w.startReasoningOutput(); err != nil {
-						return err
-					}
-					w.reasoningText.WriteString(text)
-					if err := w.emit("response.reasoning_text.delta", map[string]any{"type": "response.reasoning_text.delta", "response_id": w.id, "item_id": w.reasoningItemID(), "output_index": w.reasoningIndex, "content_index": 0, "delta": text}); err != nil {
-						return err
-					}
-				}
-				if calls, ok := d["tool_calls"].([]any); ok {
-					for _, raw := range calls {
-						if call, ok := raw.(map[string]any); ok {
-							idx := 0
-							if n, ok := numberInt(call["index"]); ok {
-								idx = n
-							}
-							if w.calls == nil {
-								w.calls = make(map[int]*responseStreamCall)
-							}
-							state := w.calls[idx]
-							if state == nil {
-								state = &responseStreamCall{index: w.nextIndex}
-								w.nextIndex++
-								w.calls[idx] = state
-							}
-							fn, _ := call["function"].(map[string]any)
-							if callID, _ := call["id"].(string); callID != "" {
-								state.id = callID
-							}
-							name, _ := fn["name"].(string)
-							if name != "" {
-								state.name = name
-							}
-							args, _ := fn["arguments"].(string)
-							if state.id == "" {
-								state.id = fmt.Sprintf("call-%s-%d", w.id, idx)
-							}
-							if state.name != "" && !state.added {
-								state.added = true
-								if err := w.emit("response.output_item.added", map[string]any{"type": "response.output_item.added", "response_id": w.id, "output_index": state.index, "item": map[string]any{"id": state.id, "type": "function_call", "status": "in_progress", "call_id": state.id, "name": state.name, "arguments": ""}}); err != nil {
-									return err
-								}
-							}
-							if args != "" {
-								state.args.WriteString(args)
-							}
-							if state.added && state.emittedArgs < state.args.Len() {
-								allArgs := state.args.String()
-								pending := allArgs[state.emittedArgs:]
-								state.emittedArgs = len(allArgs)
-								if err := w.emit("response.function_call_arguments.delta", map[string]any{"type": "response.function_call_arguments.delta", "response_id": w.id, "output_index": state.index, "item_id": state.id, "call_id": state.id, "delta": pending}); err != nil {
-									return err
-								}
-							}
-						}
-					}
-				}
+		}
+	}
+	if text, _ := delta["reasoning_content"].(string); text != "" {
+		if err := w.startReasoningOutput(); err != nil {
+			return err
+		}
+		w.reasoningText.WriteString(text)
+		if w.reasoningAdded {
+			if err := w.emitReasoningDelta(text); err != nil {
+				return err
 			}
+		}
+	}
+	calls, _ := delta["tool_calls"].([]any)
+	for _, raw := range calls {
+		if call, ok := raw.(map[string]any); ok {
+			if err := w.writeToolCall(call); err != nil {
+				return err
+			}
+		}
+	}
+	if finish, _ := choice["finish_reason"].(string); finish != "" {
+		w.finish = finish
+		return w.flushPendingOutput()
+	}
+	return nil
+}
+
+func (w *responsesStreamWriter) writeToolCall(call map[string]any) error {
+	index, _ := numberInt(call["index"])
+	state := w.calls[index]
+	if state == nil {
+		if w.calls == nil {
+			w.calls = make(map[int]*responseStreamCall)
+		}
+		state = &responseStreamCall{index: w.nextIndex}
+		w.nextIndex++
+		w.calls[index] = state
+		// Parameters can start before the name is complete. Responses only
+		// declares the name once, so wait for the choice to finish. Queue
+		// one start per item and keep its buffered data in the item itself.
+		w.pendingOutput = append(w.pendingOutput, func() error { return w.startToolOutput(index, state) })
+	}
+	fn, _ := call["function"].(map[string]any)
+	id, _ := call["id"].(string)
+	name, _ := fn["name"].(string)
+	args, _ := fn["arguments"].(string)
+	if state.added && (name != "" || (id != "" && id != state.id)) {
+		return w.failToolOutput("upstream changed a tool call after finish_reason")
+	}
+	if id != "" {
+		state.id = id
+	}
+	state.name.WriteString(name)
+	state.args.WriteString(args)
+	if state.added && args != "" {
+		return w.emitToolArgumentsDelta(state, args)
+	}
+	return nil
+}
+
+func (w *responsesStreamWriter) startToolOutput(index int, state *responseStreamCall) error {
+	if state.name.Len() == 0 {
+		return w.failToolOutput("upstream tool call is missing a name")
+	}
+	if state.id == "" {
+		state.id = fmt.Sprintf("call-%s-%d", w.id, index)
+	}
+	state.added = true
+	if err := w.emit("response.output_item.added", map[string]any{"type": "response.output_item.added", "response_id": w.id, "output_index": state.index, "item": map[string]any{"id": state.id, "type": "function_call", "status": "in_progress", "call_id": state.id, "name": state.name.String(), "arguments": ""}}); err != nil {
+		return err
+	}
+	if state.args.Len() > 0 {
+		return w.emitToolArgumentsDelta(state, state.args.String())
+	}
+	return nil
+}
+
+func (w *responsesStreamWriter) emitToolArgumentsDelta(state *responseStreamCall, args string) error {
+	return w.emit("response.function_call_arguments.delta", map[string]any{"type": "response.function_call_arguments.delta", "response_id": w.id, "output_index": state.index, "item_id": state.id, "call_id": state.id, "delta": args})
+}
+
+func (w *responsesStreamWriter) fail(rawErr any) error {
+	w.completed = true
+	w.pendingOutput = nil
+	if err := w.emit("response.failed", map[string]any{"type": "response.failed", "response": map[string]any{"id": w.id, "object": "response", "status": "failed", "error": rawErr}}); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w.dst, "data: [DONE]\n\n"); err != nil {
+		return err
+	}
+	if f, ok := w.dst.(http.Flusher); ok {
+		f.Flush()
+	}
+	return nil
+}
+
+func (w *responsesStreamWriter) failToolOutput(message string) error {
+	if err := w.fail(map[string]any{"type": "upstream_error", "message": message}); err != nil {
+		return err
+	}
+	return errors.New(message)
+}
+
+func (w *responsesStreamWriter) startOutput(start func() error) error {
+	if len(w.pendingOutput) == 0 {
+		return start()
+	}
+	w.pendingOutput = append(w.pendingOutput, start)
+	return nil
+}
+
+func (w *responsesStreamWriter) flushPendingOutput() error {
+	pending := w.pendingOutput
+	w.pendingOutput = nil
+	for _, start := range pending {
+		if err := start(); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -245,6 +302,9 @@ func (w *responsesStreamWriter) complete() error {
 	}
 	w.completed = true
 	w.ensureID(nil)
+	if err := w.flushPendingOutput(); err != nil {
+		return err
+	}
 	text := w.outputText.String()
 	reasoning := w.reasoningText.String()
 	output := make([]any, w.nextIndex)
@@ -261,7 +321,7 @@ func (w *responsesStreamWriter) complete() error {
 	sort.Ints(indexes)
 	for _, index := range indexes {
 		call := w.calls[index]
-		item := map[string]any{"id": call.id, "type": "function_call", "status": "completed", "call_id": call.id, "name": call.name, "arguments": call.args.String()}
+		item := map[string]any{"id": call.id, "type": "function_call", "status": "completed", "call_id": call.id, "name": call.name.String(), "arguments": call.args.String()}
 		output[call.index] = item
 	}
 	status := "completed"
@@ -283,7 +343,7 @@ func (w *responsesStreamWriter) complete() error {
 			toolCalls := make([]any, 0, len(indexes))
 			for _, index := range indexes {
 				call := w.calls[index]
-				toolCalls = append(toolCalls, map[string]any{"id": call.id, "type": "function", "function": map[string]any{"name": call.name, "arguments": call.args.String()}})
+				toolCalls = append(toolCalls, map[string]any{"id": call.id, "type": "function", "function": map[string]any{"name": call.name.String(), "arguments": call.args.String()}})
 			}
 			assistant["tool_calls"] = toolCalls
 		}
@@ -342,6 +402,11 @@ func (w *responsesStreamWriter) startTextOutput() error {
 	w.textStarted = true
 	w.textIndex = w.nextIndex
 	w.nextIndex++
+	return w.startOutput(w.emitTextStart)
+}
+
+func (w *responsesStreamWriter) emitTextStart() error {
+	w.textAdded = true
 	itemID := w.id + "-item"
 	if err := w.emit("response.output_item.added", map[string]any{
 		"type": "response.output_item.added", "response_id": w.id, "output_index": w.textIndex,
@@ -349,11 +414,21 @@ func (w *responsesStreamWriter) startTextOutput() error {
 	}); err != nil {
 		return err
 	}
-	return w.emit("response.content_part.added", map[string]any{
+	if err := w.emit("response.content_part.added", map[string]any{
 		"type": "response.content_part.added", "response_id": w.id, "item_id": itemID,
 		"output_index": w.textIndex, "content_index": 0,
 		"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
-	})
+	}); err != nil {
+		return err
+	}
+	if w.outputText.Len() > 0 {
+		return w.emitTextDelta(w.outputText.String())
+	}
+	return nil
+}
+
+func (w *responsesStreamWriter) emitTextDelta(text string) error {
+	return w.emit("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "response_id": w.id, "item_id": w.id + "-item", "output_index": w.textIndex, "content_index": 0, "delta": text})
 }
 
 // reasoningItemID 思考 item 的 id。按 Responses API 的惯例（rs_ 前缀）与
@@ -362,9 +437,7 @@ func (w *responsesStreamWriter) reasoningItemID() string {
 	return w.id + "-reasoning"
 }
 
-// startReasoningOutput 首个 reasoning_content 片段到达时发出思考 item 的
-// added 事件（正文 item 的镜像逻辑）。思考通常先于正文，谁先到达谁占
-// 较小的 output_index。
+// startReasoningOutput 为首个 reasoning_content 片段分配 output_index。
 func (w *responsesStreamWriter) startReasoningOutput() error {
 	if w.reasoningStarted {
 		return nil
@@ -372,10 +445,25 @@ func (w *responsesStreamWriter) startReasoningOutput() error {
 	w.reasoningStarted = true
 	w.reasoningIndex = w.nextIndex
 	w.nextIndex++
-	return w.emit("response.output_item.added", map[string]any{
+	return w.startOutput(w.emitReasoningStart)
+}
+
+func (w *responsesStreamWriter) emitReasoningStart() error {
+	w.reasoningAdded = true
+	if err := w.emit("response.output_item.added", map[string]any{
 		"type": "response.output_item.added", "response_id": w.id, "output_index": w.reasoningIndex,
 		"item": map[string]any{"id": w.reasoningItemID(), "type": "reasoning", "status": "in_progress", "summary": []any{}, "content": []any{}},
-	})
+	}); err != nil {
+		return err
+	}
+	if w.reasoningText.Len() > 0 {
+		return w.emitReasoningDelta(w.reasoningText.String())
+	}
+	return nil
+}
+
+func (w *responsesStreamWriter) emitReasoningDelta(text string) error {
+	return w.emit("response.reasoning_text.delta", map[string]any{"type": "response.reasoning_text.delta", "response_id": w.id, "item_id": w.reasoningItemID(), "output_index": w.reasoningIndex, "content_index": 0, "delta": text})
 }
 
 func (w *responsesStreamWriter) emit(event string, v map[string]any) error {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -20,7 +21,7 @@ func completionFrame(t *testing.T, choice map[string]any) string {
 func completionToolFrame(t *testing.T, index int, args string) string {
 	t.Helper()
 	return completionFrame(t, map[string]any{"index": 0, "delta": map[string]any{
-		"tool_calls": []any{map[string]any{"index": index, "id": "call-fixture", "type": "function",
+		"tool_calls": []any{map[string]any{"index": index, "id": "call-fixture-" + strconv.Itoa(index), "type": "function",
 			"function": map[string]any{"name": "fixture", "arguments": args}}},
 	}})
 }
@@ -106,8 +107,14 @@ func TestAggregateCompletedParallelAndLegacyTools(t *testing.T) {
 		if len(calls) != want {
 			t.Fatalf("legacy=%t calls=%d want=%d", legacy, len(calls), want)
 		}
-		for _, call := range calls {
+		for i, call := range calls {
 			fn := call["function"].(map[string]any)
+			if !legacy {
+				wantArgs := []string{`{"a":1}`, `{"b":2}`}
+				if call["id"] != "call-fixture-"+strconv.Itoa(i) || fn["name"] != "fixture" || fn["arguments"] != wantArgs[i] {
+					t.Fatalf("parallel call %d was mixed up: %v", i, call)
+				}
+			}
 			if !json.Valid([]byte(fn["arguments"].(string))) {
 				t.Fatal("completed arguments were damaged")
 			}

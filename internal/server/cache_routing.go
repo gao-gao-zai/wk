@@ -32,6 +32,7 @@ type chatRoute struct {
 	reason, shadowUID  string
 	queueReason        string
 	switchResult       string
+	anthropicAffinity  *anthropicAffinity
 	cacheKnown         bool
 	tenant             string
 	authorityErr       error
@@ -94,6 +95,7 @@ func routeNamespace(r *http.Request) string {
 
 func (h *Handler) beginResolvedChatRoute(r *http.Request, identity session.Identity, model string, doc map[string]any, allow map[string]bool) *chatRoute {
 	c := &chatRoute{h: h, source: identity.Source, model: model, reason: "rotation"}
+	c.anthropicAffinity, _ = r.Context().Value(anthropicAffinityKey{}).(*anthropicAffinity)
 	preferred := ""
 	states := h.cfg.Pool.RoutingStates(model, allow)
 	if c.authorityErr = h.cfg.Pool.SharedError(); c.authorityErr != nil {
@@ -475,18 +477,16 @@ func (c *chatRoute) success(st *chatStat, sent time.Time, cacheKnown bool) {
 			// stream. A locally synthesized [DONE] cannot confirm completion.
 			c.switchResult = "unconfirmed"
 		} else if st.uid != "" {
-			// Keep the dispatch lease for logging. Only the first successful
-			// switch from this generation may publish a new primary.
-			_, changed, err := c.h.cfg.Session.ReplaceIfCurrentChecked(c.key, c.lease, st.uid)
-			switch {
-			case err != nil:
-				// The response has already been sent. Never retry the model call.
-				c.switchResult = "error"
-				log.Printf("[cache_route] primary switch failed: %T", err)
-			case changed:
-				c.switchResult = "switched"
-			default:
-				c.switchResult = "stale"
+			if c.anthropicAffinity != nil {
+				uid := st.uid
+				c.anthropicAffinity.finishSwitch = func(confirmed bool) string {
+					if !confirmed {
+						return "unconfirmed"
+					}
+					return c.switchPrimary(uid)
+				}
+			} else {
+				c.switchResult = c.switchPrimary(st.uid)
 			}
 		}
 	}
@@ -501,6 +501,22 @@ func (c *chatRoute) success(st *chatStat, sent time.Time, cacheKnown bool) {
 	}
 }
 
+func (c *chatRoute) switchPrimary(uid string) string {
+	// Keep the dispatch lease for logging. Only the first successful switch
+	// from this generation may publish a new primary.
+	_, changed, err := c.h.cfg.Session.ReplaceIfCurrentChecked(c.key, c.lease, uid)
+	switch {
+	case err != nil:
+		// The response has already been sent. Never retry the model call.
+		log.Printf("[cache_route] primary switch failed: %T", err)
+		return "error"
+	case changed:
+		return "switched"
+	default:
+		return "stale"
+	}
+}
+
 func (c *chatRoute) log(st *chatStat) {
 	st.queueWait = c.wait
 	if c.h.cacheRouter == nil {
@@ -511,6 +527,15 @@ func (c *chatRoute) log(st *chatStat) {
 	if hash == "" {
 		hash = c.trace.Root
 	}
-	log.Printf("[cache_route] response_id=%q key_source=%s key_hash=%s primary_hash=%s account_hash=%s binding_version=%d reason=%s shadow_account_hash=%s predicted_cache=%d actual_cache=%d cache_known=%t input_tokens=%d queue_ms=%d queue_result=%q active_sessions=%d hot_sessions=%d status=%d%s switch_result=%q",
-		st.id, c.source, hash, c.h.cacheRouter.Hash(c.lease.UID), c.h.cacheRouter.Hash(st.uid), c.lease.Version, c.reason, c.h.cacheRouter.Hash(c.shadowUID), c.predicted, st.cacheRead, c.cacheKnown, st.inputTokens, c.wait.Milliseconds(), c.queueReason, active, hot, st.status, st.workBuddyTiming.logFields(st.start), c.switchResult)
+	// Keep admission metrics at the original sampling point. Only the
+	// outcome of a pending switch depends on the outer protocol writer.
+	logResult := func(result string) {
+		const format = "[cache_route] response_id=%q key_source=%s key_hash=%s primary_hash=%s account_hash=%s binding_version=%d reason=%s shadow_account_hash=%s predicted_cache=%d actual_cache=%d cache_known=%t input_tokens=%d queue_ms=%d queue_result=%q active_sessions=%d hot_sessions=%d status=%d%s switch_result=%q"
+		log.Printf(format, st.id, c.source, hash, c.h.cacheRouter.Hash(c.lease.UID), c.h.cacheRouter.Hash(st.uid), c.lease.Version, c.reason, c.h.cacheRouter.Hash(c.shadowUID), c.predicted, st.cacheRead, c.cacheKnown, st.inputTokens, c.wait.Milliseconds(), c.queueReason, active, hot, st.status, st.workBuddyTiming.logFields(st.start), result)
+	}
+	if a := c.anthropicAffinity; a != nil && a.finishSwitch != nil {
+		a.logSwitch = logResult
+		return
+	}
+	logResult(c.switchResult)
 }

@@ -414,7 +414,15 @@ curl http://localhost:7863/v1/messages \
   -d '{"model":"glm-5.2","max_tokens":1024,"messages":[{"role":"user","content":"你好"}],"stream":true}'
 ```
 
-支持文本、URL/Base64 图片、客户端工具定义和调用、工具结果、常见工具选择及流式和非流式响应。流式工具参数会在完成后按工具分别输出，以保证并行调用不串块。`thinking` 预算和 `output_config.effort` 近似映射到 `reasoning_effort`，具体效果由模型决定；不生成 Anthropic 签名 thinking 块，历史 thinking 块不会转发。`cache_control` 不映射为上游缓存断点；`top_k` 不转发。Anthropic 服务端工具、结构化输出格式、文档和其他未支持的内容块会返回 400，而不会伪装成原生支持；不提供 `/v1/messages/count_tokens`。`strict: true` 工具默认允许静默降级为普通工具（不保证 schema 强约束）；设置 `features.anthropic_strict_downgrade=false`、`WB2A_ANTHROPIC_STRICT_DOWNGRADE=false` 或关闭控制台「Anthropic strict 静默降级」后，带该约束的请求返回 400。该开关保存后即时生效。流式转换每 10 秒发送 ping，避免推理或缓冲工具参数期间空闲超时；保留请求追踪及防缓冲响应头。计费和缓存统计依赖上游提供的 usage，缺失时不会凭空估算。停止序列触发情况及部分上游专有语义无法完整还原。
+支持文本、URL/Base64 图片、客户端工具、工具结果、常见工具选择及流式和非流式响应。
+
+- **系统消息**。推荐使用顶层 `system`。兼容客户端在 `messages` 中发送的 `role: "system"`，支持字符串或文本块数组，保留原位置。工具调用结果尚未收齐时插入系统消息会返回 400。上游模型对中途系统消息的支持可能有差异。
+- **工具调用**。按索引拼接工具名和参数，流式输出会等待参数完整再分别发送。缺少 ID 的调用会分配可回传的 `toolu_` 标识。同一索引改用其他 ID、同批多个索引复用同一 ID，或上游报告工具结束但没有实际调用时，非流式返回 502，已打开的流以错误事件结束。工具定义重名、强制调用未声明的工具，或在 WorkBuddy 强制指定与选择模式冲突的 `auto`、`required`、`none` 时返回 400。
+- **严格模式**。`strict: true` 默认降级为普通工具，不保证 schema 强约束。设置 `features.anthropic_strict_downgrade=false`、`WB2A_ANTHROPIC_STRICT_DOWNGRADE=false` 或关闭控制台「Anthropic strict 静默降级」后，带该约束的请求返回 400。该开关保存后即时生效。
+- **思考模式**。`thinking` 预算和 `output_config.effort` 近似映射到 `reasoning_effort`，具体效果由模型决定。对 WorkBuddy 的 DeepSeek 模型，显式 `thinking.type=disabled` 优先于 effort。历史 thinking 块不会转发，响应不生成签名 thinking 块。
+- **传输与计量**。流式转换每 10 秒发送 ping，保留请求追踪及防缓冲响应头。计费和缓存统计依赖上游 usage，缺失时不估算。停止序列触发情况及部分上游专有语义无法完整还原。
+
+`cache_control` 不映射为上游缓存断点，`top_k` 不转发。Anthropic 服务端工具、结构化输出格式、文档和其他未支持的内容块会返回 400。暂不提供 `/v1/messages/count_tokens`。
 
 ## 配置说明
 
@@ -809,7 +817,7 @@ Disabled ←────┘ (session 死亡，永久)
 
 窗口汇总另含 `credits_upstream`、`credits_estimated`、`credit_upstream_requests`、`credit_estimated_requests`
 和 `credit_unknown_requests`。控制台显示上游值与估算值的合计、来源拆分及未知覆盖率，未知请求不视为零成本。
-`cache_write_tokens` 仍兼容上游未命中/创建字段，页面将其标为“未命中 / 创建输入”，不据此承诺后续缓存复用。
+请求日志 `cache_write_tokens` 优先使用明确的创建量，包括零。上游只提供未命中量时才使用该值，页面标为“未命中 / 创建输入”。Messages 的 `cache_creation_input_tokens` 始终只采用创建量。以上均不保证后续缓存复用。
 
 stdout 同时保留一行便于排查的表格日志：
 
@@ -973,6 +981,8 @@ ZCode 等使用 OpenAI Compatible 提供商的客户端，Base URL 应填写
 上游 WorkBuddy 返回的请求 ID 会原值传给客户端：兼容响应体中的 `id`、`request_id`、
 `requestId`、`requestID`、`record_id`、`recordId`、`recordID` 以及常见请求 ID 响应头。Chat Completions、Responses
 和请求日志使用同一个上游 ID，不添加前缀，也不重新生成；只有上游完全未返回 ID 时才使用本地兜底 ID。
+
+`/v1/responses` 的流式工具名可能分片到达。为保持名称和输出顺序一致，服务会等到 `finish_reason` 再发出该工具及其后首次出现的输出项。已经开始的正文和推理仍按增量发送。
 
 重复调用 `/v1/responses` 时应复用稳定的 `prompt_cache_key` 或 `conversation`；使用上一轮返回的 `previous_response_id` 时，服务会恢复该轮上下文并沿用会话路由。`conversation` 本身只用于账号路由，不会自动恢复历史。会话正文同步保存到 PostgreSQL 或本地 SQLite，内存只缓存索引信息，不需要配置 Redis 即可在重启后接续。
 

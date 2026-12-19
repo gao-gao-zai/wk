@@ -72,3 +72,17 @@ func TestDesktopObservationPreservesLegacyTemplate(t *testing.T) {
 		t.Fatal("pure event task compatibility changed")
 	}
 }
+
+func TestDesktopObservationCacheWritesStaySeparateFromMisses(t *testing.T) {
+	for _, key := range []string{"cache_creation_input_tokens", "cache_write_tokens"} {
+		usage := MergeUsage(nil, map[string]any{"cache_creation_input_tokens": 80})
+		usage = MergeUsage(usage, map[string]any{"prompt_tokens_details": map[string]any{key: 21}})
+		usage = MergeUsage(usage, map[string]any{"prompt_cache_miss_tokens": 30})
+		r := DesktopChatResult{Usage: usage}
+		for _, ev := range r.ObserveEvents([]DesktopEvent{{"eventCode": "chat_message_response"}, {"eventCode": "chat_request_response"}}) {
+			if ev["cachedWriteTokens"] != 21 || ev["cachedMissTokens"] != 30 {
+				t.Fatalf("counts in %v", ev)
+			}
+		}
+	}
+}

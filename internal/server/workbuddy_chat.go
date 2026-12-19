@@ -458,7 +458,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
 			st.status = http.StatusOK
 			stats := newChatStatsReaderSince(rc, st.start)
-			streamErr := upstream.StreamWithOptionsAndID(w, stats, passthrough, upstreamHeaderID)
+			streamErr := upstream.NewChatOutput(bodyDoc, upstreamHeaderID).Stream(w, stats, passthrough)
 			st.rawTerminal = stats.rawOutcome()
 			st.streamSwitchOK = stats.sawSentinel && stats.sawChoice && !stats.unparsedFrame
 			st.ttfb = stats.TTFB()
@@ -494,7 +494,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			return
 		}
 		aggregateStats := newChatStatsReaderSince(rc, st.start)
-		resp, err := upstream.AggregateWithID(aggregateStats, upstreamHeaderID)
+		resp, err := upstream.NewChatOutput(bodyDoc, upstreamHeaderID).Aggregate(aggregateStats)
 		st.workBuddyTiming.firstFrame(st.start, aggregateStats.TTFB())
 		if v, ok := aggregateStats.CreditUsage(); ok {
 			st.creditsConsumed, st.creditSource = v, "upstream"

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 
@@ -60,8 +61,15 @@ func prepareCodeArtsRequest(h *Handler, doc map[string]any, _ *http.Request, res
 		return providerPrepared{}, codeartsruntime.ErrModels
 	}
 	var outbound map[string]any
-	if json.Unmarshal(raw, &outbound) != nil {
+	// Clone with exact numbers for tool schemas (e.g. 64-bit enum IDs).
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&outbound) != nil {
 		return providerPrepared{}, codeartsruntime.ErrModels
+	}
+	// The CodeArts validator expects n as a native scalar (only n=1 is supported).
+	if n, ok := doc["n"]; ok {
+		outbound["n"] = n
 	}
 	if h.cfg.PromptGuard != nil {
 		if err = h.cfg.PromptGuard.ApplyIdentity(outbound, resolved.Identity, resolved.LegacyPrompt); err != nil {
