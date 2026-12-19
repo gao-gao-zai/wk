@@ -14,7 +14,7 @@ import (
 func queueAlternatives(start time.Time, remaining time.Duration, target cacheroute.Plan, plans []cacheroute.Plan, cfg cacheroute.Config, states []pool.RoutingState, tried map[string]bool) pool.QueueAlternatives {
 	const grace = 120 * time.Millisecond
 	var q pool.QueueAlternatives
-	if remaining <= grace {
+	if target.CacheTokens > noBorrowAbove || remaining <= grace {
 		return q
 	}
 	for _, other := range plans {

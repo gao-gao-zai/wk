@@ -544,6 +544,13 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			return
 		}
 	}
+	if route.pinnedUID != "" && lastErr == nil {
+		const msg = "cache-bound account unavailable; no alternate account was used"
+		st.status = http.StatusServiceUnavailable
+		setRequestError(st, "cache_account_unavailable", msg)
+		writeOpenAIError(w, st.status, "cache_account_unavailable", msg)
+		return
+	}
 	msg := "all accounts unavailable (cooling/disabled)"
 	if lastErr != nil {
 		msg += ": " + lastErr.Error()

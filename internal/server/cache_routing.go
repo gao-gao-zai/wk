@@ -16,10 +16,14 @@ import (
 	"workbuddy2api/internal/session"
 )
 
+// This is a cache-token threshold, independent of timeout and prefill speed.
+const noBorrowAbove = 24_400
+
 type chatRoute struct {
 	h                  *Handler
 	key, source, model string
 	lease              session.Lease
+	pinnedUID          string // request-scoped, survives scope rechecks and retries
 	trace              cacheroute.Trace
 	wait               time.Duration
 	predicted          int
@@ -95,8 +99,13 @@ func (h *Handler) beginResolvedChatRoute(r *http.Request, identity session.Ident
 	if h.cacheRouter != nil {
 		c.tenant = h.cacheRouter.Hash(routeNamespace(r))
 		c.trace = h.cacheRouter.Build(routeNamespace(r), model, doc)
-		if plans := h.cacheRouter.Plans("", c.trace, states, nil); len(plans) > 0 && !h.cacheRouter.Config().Shadow {
-			preferred = plans[0].UID
+		if c.admissionEnabled() {
+			plans, best := h.cacheRouter.PlansWithBest("", c.trace, states, nil)
+			if best.CacheTokens > noBorrowAbove {
+				preferred, c.pinnedUID = best.UID, best.UID
+			} else if len(plans) > 0 {
+				preferred = plans[0].UID
+			}
 		}
 	}
 	if identity.Empty() || h.cfg.Session == nil || identity.Source == "prefix" && (h.cacheRouter == nil || h.cacheRouter.Config().Shadow) {
@@ -132,6 +141,10 @@ func (h *Handler) beginResolvedChatRoute(r *http.Request, identity session.Ident
 	sort.Strings(healthy)
 	sort.Strings(available)
 	c.lease, _, c.authorityErr = h.cfg.Session.ResolveLeaseWithCandidatesChecked(c.key, allow, preferred, healthy, available)
+	if c.pinnedUID != "" && c.lease.UID != "" {
+		// The existing authorized, healthy binding wins over a faster prefix match.
+		c.pinnedUID = c.lease.UID
+	}
 	return c
 }
 
@@ -159,6 +172,28 @@ func (c *chatRoute) acquire(ctx context.Context, tried, allow map[string]bool) (
 	}
 }
 
+// Resolve the pin before cost-based selection. Never widen the caller's
+// authorization scope or clear tried to make a protected account available.
+func (c *chatRoute) routePlans(states []pool.RoutingState, tried map[string]bool) []cacheroute.Plan {
+	r := c.h.cacheRouter
+	if c.pinnedUID == "" {
+		plans, best := r.PlansWithBest(c.lease.UID, c.trace, states, tried)
+		if !c.admissionEnabled() || best.CacheTokens <= noBorrowAbove {
+			return plans
+		}
+		c.pinnedUID = c.lease.UID
+		if c.pinnedUID == "" {
+			c.pinnedUID = best.UID
+		}
+	}
+	for i, state := range states {
+		if state.UID == c.pinnedUID {
+			return r.Plans(c.pinnedUID, c.trace, states[i:i+1], tried)
+		}
+	}
+	return nil
+}
+
 func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]bool) (*auth.Auth, error) {
 	if c.authorityErr != nil {
 		return nil, c.authorityErr
@@ -175,7 +210,10 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 	c.predicted = 0
 	if c.h.cacheRouter != nil {
 		cfg := c.h.cacheRouter.Config()
-		plans := c.h.cacheRouter.Plans(c.lease.UID, c.trace, states, tried)
+		plans := c.routePlans(states, tried)
+		if c.pinnedUID != "" && len(plans) == 0 {
+			return nil, nil
+		}
 		if len(plans) > 0 {
 			plan := plans[0]
 			if cfg.Shadow {
@@ -205,7 +243,10 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 				if acct == nil && remaining > 0 {
 					start := time.Now()
 					waitCtx, cancel := context.WithTimeout(ctx, remaining)
-					alternatives := queueAlternatives(start, remaining, plan, plans, cfg, states, tried)
+					var alternatives pool.QueueAlternatives
+					if c.pinnedUID == "" {
+						alternatives = queueAlternatives(start, remaining, plan, plans, cfg, states, tried)
+					}
 					var lease pool.Lease
 					var waitErr error
 					acct, lease, waitErr = p.WaitForRoute(waitCtx, plan.UID, c.model, cfg.MaxPending, cfg.MaxPendingTotal, c.request(plan.CacheTokens >= 512), tried, allow, alternatives, c.recheck)
@@ -259,6 +300,10 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 					if acct.UID == c.lease.UID {
 						c.reason = "primary"
 					}
+				} else if acct == nil && c.pinnedUID != "" {
+					c.predicted = plan.CacheTokens
+					c.reason = "cache_account_unavailable"
+					return nil, nil
 				} else if acct == nil {
 					// Budget exhausted/queue full: reconsider warm accounts
 					// before permitting a cold availability fallback.

@@ -17,6 +17,12 @@ func TestQueueAlternativePrefillBudget(t *testing.T) {
 	plans := []cacheroute.Plan{target, {UID: "B", CacheTokens: 31000}}
 	states := []pool.RoutingState{{UID: "A", Healthy: true}, {UID: "B", Healthy: true}}
 	q := queueAlternatives(now, 5*time.Second, target, plans, cfg, states, nil)
+	if !q.ColdAt.IsZero() || !q.ComparableAt.IsZero() || len(q.Comparable) != 0 {
+		t.Fatalf("large prefix allowed an alternate: %+v", q)
+	}
+	target.CacheTokens = 24400
+	plans[0], plans[1].CacheTokens = target, 24000
+	q = queueAlternatives(now, 5*time.Second, target, plans, cfg, states, nil)
 	if !q.ColdAt.IsZero() || q.ComparableAt.Sub(now) != 120*time.Millisecond || len(q.Comparable) != 1 || !q.Comparable[0].Related {
 		t.Fatalf("expected comparable borrow only: %+v", q)
 	}

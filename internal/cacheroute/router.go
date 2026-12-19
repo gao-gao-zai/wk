@@ -302,6 +302,13 @@ func (r *Router) prune(now time.Time) {
 // Plans selects a small shortlist with comparable cache coverage, then ranks
 // estimated wait + uncached prefill. Near ties keep the existing primary.
 func (r *Router) Plans(primary string, t Trace, states []pool.RoutingState, tried map[string]bool) []Plan {
+	plans, _ := r.PlansWithBest(primary, t, states, tried)
+	return plans
+}
+
+// PlansWithBest also reports the strongest eligible cache match before queue
+// cost ranking and shortlist truncation can hide a busy account.
+func (r *Router) PlansWithBest(primary string, t Trace, states []pool.RoutingState, tried map[string]bool) ([]Plan, Plan) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
@@ -361,6 +368,7 @@ func (r *Router) Plans(primary string, t Trace, states []pool.RoutingState, trie
 	// from different input estimates. The closest recorded prefix supplies a
 	// common density; throughput and queue estimates remain account-specific.
 	input := max(best, int(float64(t.Bytes)*density))
+	var strongest Plan
 	for i := range plans {
 		p := &plans[i]
 		perf := r.perf[p.UID+"\x00"+t.Model]
@@ -370,6 +378,9 @@ func (r *Router) Plans(primary string, t Trace, states []pool.RoutingState, trie
 		}
 		p.InputTokens = input
 		p.CostSeconds = p.QueueSeconds + float64(max(0, input-p.CacheTokens))/v
+		if best > 0 && p.CacheTokens == best && (strongest.UID == "" || p.UID < strongest.UID) {
+			strongest = *p
+		}
 	}
 	floor := float64(best) * (1 - r.cfg.MaxCacheLoss)
 	kept := plans[:0]
@@ -398,7 +409,7 @@ func (r *Router) Plans(primary string, t Trace, states []pool.RoutingState, trie
 	if len(plans) > r.cfg.MaxCandidates {
 		plans = plans[:r.cfg.MaxCandidates]
 	}
-	return plans
+	return plans, strongest
 }
 
 // Observe only records successful requests with measured input usage. A late
