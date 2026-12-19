@@ -58,7 +58,12 @@ func TestSharedSessionResolvedOnceBeforePromptRewrite(t *testing.T) {
 		t.Fatal("consumer recomputed identity from rewritten prompt")
 	}
 	route := h.beginResolvedChatRoute(req, resolved.Identity, "glm-5.2", doc, nil)
-	if route.key != resolved.Identity.AccountKey("glm-5.2") || route.lease.UID == "" {
+	acct, err := route.acquire(req.Context(), nil, nil)
+	if err != nil || acct == nil {
+		t.Fatal("failed to acquire new conversation", err)
+	}
+	defer route.release(acct.UID)
+	if route.key != resolved.Identity.AccountKey("glm-5.2") || route.lease.UID != acct.UID {
 		t.Fatal("account routing did not consume shared identity")
 	}
 	otherScope := req.WithContext(context.WithValue(req.Context(), scopeKey{}, requestScope{kind: "group", group: "other", keyID: "key"}))

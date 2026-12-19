@@ -22,6 +22,8 @@ const noBorrowAbove = 24_400
 type chatRoute struct {
 	h                  *Handler
 	key, source, model string
+	legacyKey          string
+	firstPending       bool
 	lease              session.Lease
 	pinnedUID          string // request-scoped, survives scope rechecks and retries
 	trace              cacheroute.Trace
@@ -40,7 +42,7 @@ func (c *chatRoute) admissionEnabled() bool {
 	return c.h.cacheRouter != nil && !c.h.cacheRouter.Config().Shadow
 }
 func (c *chatRoute) request(related bool) pool.RouteRequest {
-	return pool.RouteRequest{Tenant: c.tenant, Session: c.key, Prefix: c.trace.Root, Related: related}
+	return pool.RouteRequest{Tenant: c.tenant, Session: c.key, Prefix: c.trace.Root, Related: related, NoAlternatives: c.pinnedUID != ""}
 }
 func (c *chatRoute) pickUID(uid string, related bool, tried, allow map[string]bool) *auth.Auth {
 	if c.authorityErr != nil {
@@ -112,22 +114,40 @@ func (h *Handler) beginResolvedChatRoute(r *http.Request, identity session.Ident
 		return c
 	}
 	c.key = identity.AccountKey(model)
-	if _, exists := h.cfg.Session.LookupLease(c.key); !exists {
-		legacyKey := identity.LegacyRaw()
-		if identity.Source == "prefix" {
-			legacyKey = session.ScopedKey(routeNamespace(r), model, "prefix:"+c.trace.Root)
+	c.legacyKey = identity.LegacyRaw()
+	if identity.Source == "prefix" {
+		c.legacyKey = session.ScopedKey(routeNamespace(r), model, "prefix:"+c.trace.Root)
+	}
+	c.resolveBinding(r.Context(), states, allow, preferred, true)
+	return c
+}
+
+func (c *chatRoute) resolveBinding(ctx context.Context, states []pool.RoutingState, allow map[string]bool, preferred string, deferNew bool) {
+	h := c.h
+	current, legacy, err := h.cfg.Session.LookupRoute(ctx, c.key, c.legacyKey)
+	if err != nil {
+		c.authorityErr = err
+		return
+	}
+	valid := false
+	for _, state := range states {
+		if !state.Healthy {
+			continue
 		}
-		if legacy, ok := h.cfg.Session.LookupLease(legacyKey); ok {
-			for _, state := range states {
-				if state.UID == legacy.UID && state.Healthy {
-					preferred = legacy.UID
-					break
-				}
+		if state.UID == current.UID || state.UID == legacy.UID {
+			valid = true
+			if state.UID == legacy.UID {
+				preferred = legacy.UID
 			}
+			break
 		}
 	}
-	if preferred == "" && c.admissionEnabled() && !h.cacheRouter.Config().ProtectionDisabled {
-		preferred = h.cfg.Pool.RecommendRoute(model, c.request(false), nil, allow)
+	if preferred == "" && !valid && c.admissionEnabled() && !h.cacheRouter.Config().ProtectionDisabled {
+		if deferNew {
+			c.firstPending = true
+			return
+		}
+		preferred = h.cfg.Pool.RecommendRoute(c.model, c.request(false), nil, allow)
 	}
 	var healthy, available []string
 	for _, s := range states {
@@ -145,7 +165,48 @@ func (h *Handler) beginResolvedChatRoute(r *http.Request, identity session.Ident
 		// The existing authorized, healthy binding wins over a faster prefix match.
 		c.pinnedUID = c.lease.UID
 	}
-	return c
+}
+
+// A prefix can appear while waiting for admission. Preserve the strongest
+// match before the shortlist is truncated, just like initial route planning.
+func (c *chatRoute) acquireFirst(ctx context.Context, allow map[string]bool) (*auth.Auth, error) {
+	c.firstPending = false
+	p := c.h.cfg.Pool
+	var preferred string
+	a, lease, binding, err := p.AcquireNewRoute(ctx, c.model, c.request(false), allow, c.h.cfg.Session, c.legacyKey, func(states []pool.RoutingState) bool {
+		plans, best := c.h.cacheRouter.PlansWithBest("", c.trace, states, nil)
+		if best.CacheTokens > noBorrowAbove {
+			preferred, c.pinnedUID = best.UID, best.UID
+		} else if len(plans) > 0 {
+			preferred = plans[0].UID
+		}
+		return preferred != ""
+	})
+	if err != nil {
+		return nil, err
+	}
+	if a != nil {
+		c.lease, c.reason = binding, "primary"
+		if p.SharedEnabled() {
+			c.poolLeases = map[string]pool.Lease{a.UID: lease}
+		}
+		if err := ctx.Err(); err != nil {
+			c.releaseBeforeDispatch(ctx, a.UID)
+			return nil, err
+		}
+		return a, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Another request may have created this binding or filled the pool.
+	// Keep normal sticky routing, per-account queues and borrowing budgets.
+	states := p.RoutingStates(c.model, allow)
+	if err := p.SharedError(); err != nil {
+		return nil, err
+	}
+	c.resolveBinding(ctx, states, allow, preferred, false)
+	return nil, c.authorityErr
 }
 
 func (c *chatRoute) acquire(ctx context.Context, tried, allow map[string]bool) (*auth.Auth, error) {
@@ -200,6 +261,15 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if c.firstPending {
+		if len(tried) == 0 {
+			if a, err := c.acquireFirst(ctx, allow); a != nil || err != nil {
+				return a, err
+			}
+		} else {
+			c.firstPending = false
+		}
 	}
 	p := c.h.cfg.Pool
 	states := p.RoutingStates(c.model, allow)

@@ -51,7 +51,8 @@ func (m *poolMutex) RUnlock() { m.Unlock() }
 
 type sharedFailure struct{ err error }
 type sharedPool struct {
-	reads sharedReads
+	reads          sharedReads
+	firstAdmission chan struct{}
 	// Set only by the isolated benchmark before either member runs.
 	observe      func(phase string, elapsed time.Duration, bytes int)
 	store        *coordination.Store
@@ -158,7 +159,7 @@ func (p *Pool) EnableShared(ctx context.Context, store *coordination.Store, owne
 		return err
 	}
 	defer tx.Rollback()
-	s := &sharedPool{store: store, owner: owner, alive: alive}
+	s := &sharedPool{store: store, owner: owner, alive: alive, firstAdmission: make(chan struct{}, 1)}
 	raw := tx.Value()
 	initializing := string(raw) == "null"
 	if initializing {
@@ -604,13 +605,7 @@ func (p *Pool) AcquireShared(model string, r RouteRequest, tried, allow map[stri
 			p.mu.Unlock()
 			return nil, Lease{}, err
 		}
-		s.state.NextFence++
-		lease = Lease{hex.EncodeToString(nonce[:]), a.UID, s.owner, s.state.NextFence}
-		s.state.Leases[lease.ID] = sharedLease{Lease: lease, Route: r, Routed: useRoute}
-		p.byUID[a.UID].inFlight.Add(1)
-		if useRoute {
-			p.startRouteLocked(a.UID, r, time.Now())
-		}
+		lease = p.reserveSharedLocked(s, a.UID, r, useRoute, nonce)
 	}
 	p.mu.Unlock()
 	if err := p.SharedError(); err != nil {
@@ -620,6 +615,17 @@ func (p *Pool) AcquireShared(model string, r RouteRequest, tried, allow map[stri
 		return nil, Lease{}, err
 	}
 	return a, lease, nil
+}
+
+func (p *Pool) reserveSharedLocked(s *sharedPool, uid string, r RouteRequest, useRoute bool, nonce [24]byte) Lease {
+	s.state.NextFence++
+	lease := Lease{hex.EncodeToString(nonce[:]), uid, s.owner, s.state.NextFence}
+	s.state.Leases[lease.ID] = sharedLease{Lease: lease, Route: r, Routed: useRoute}
+	p.byUID[uid].inFlight.Add(1)
+	if useRoute {
+		p.startRouteLocked(uid, r, time.Now())
+	}
+	return lease
 }
 
 func (p *Pool) ReleaseLease(lease Lease) error {

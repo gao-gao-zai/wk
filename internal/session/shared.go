@@ -28,32 +28,43 @@ func (r *Router) shared(fn func(*Router) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	return r.cfg.Authority.Update(ctx, "session/bindings", func(raw json.RawMessage) (json.RawMessage, error) {
-		state := sharedBindings{Format: 1, Entries: map[string]entry{}}
-		if len(raw) > 0 && string(raw) != "null" {
-			if err := json.Unmarshal(raw, &state); err != nil {
-				return nil, err
-			}
-			if state.Format != 1 || state.Entries == nil {
-				return nil, fmt.Errorf("unsupported shared session state")
-			}
+		local, err := r.sharedRouter(raw)
+		if err != nil {
+			return nil, err
 		}
-		if len(state.Entries) > r.cfg.MaxEntries {
-			return nil, fmt.Errorf("shared binding limit exceeded")
-		}
-		cfg := r.cfg
-		cfg.Authority = nil
-		cfg.Store = redisstore.Noop{}
-		b := NewBindingStore[string](BindingPolicy{TTL: cfg.TTL, MaxEntries: cfg.MaxEntries}, state.Entries)
-		if state.Version > b.version {
-			b.version = state.Version
-		}
-		local := &Router{BindingStore: b, cfg: cfg}
 		if err := fn(local); err != nil {
 			return nil, err
 		}
-		state.Entries, state.Version = b.entries, b.version
-		return json.Marshal(state)
+		return local.marshalShared()
 	})
+}
+
+func (r *Router) sharedRouter(raw json.RawMessage) (*Router, error) {
+	state := sharedBindings{Format: 1, Entries: map[string]entry{}}
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &state); err != nil {
+			return nil, err
+		}
+		if state.Format != 1 || state.Entries == nil {
+			return nil, fmt.Errorf("unsupported shared session state")
+		}
+	}
+	if len(state.Entries) > r.cfg.MaxEntries {
+		return nil, fmt.Errorf("shared binding limit exceeded")
+	}
+	cfg := r.cfg
+	cfg.Authority = nil
+	cfg.Store = redisstore.Noop{}
+	b := NewBindingStore[string](BindingPolicy{TTL: cfg.TTL, MaxEntries: cfg.MaxEntries}, state.Entries)
+	if state.Version > b.version {
+		b.version = state.Version
+	}
+	local := &Router{BindingStore: b, cfg: cfg}
+	return local, nil
+}
+
+func (r *Router) marshalShared() (json.RawMessage, error) {
+	return json.Marshal(sharedBindings{Format: 1, Version: r.version, Entries: r.entries})
 }
 
 // ResolveLeaseWithCandidatesChecked returns coordination failures to the

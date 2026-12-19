@@ -14,6 +14,9 @@ import (
 type RouteRequest struct {
 	Tenant, Session, Prefix string
 	Related                 bool
+	// NoAlternatives disables soft-reservation alternatives for this request.
+	// It never changes authorization and is not part of persisted route state.
+	NoAlternatives bool `json:"-"`
 }
 
 type AdmissionConfig struct {
@@ -247,6 +250,9 @@ func (p *Pool) readyRouteLocked(uid, model string, tried, allow map[string]bool,
 }
 
 func (p *Pool) alternativeLocked(uid, model string, r RouteRequest, tried, allow map[string]bool, now time.Time) bool {
+	if r.NoAlternatives {
+		return false
+	}
 	for other := range p.byUID {
 		if other != uid && p.readyRouteLocked(other, model, tried, allow, now) && !p.reservedLocked(other, r, now) {
 			return true

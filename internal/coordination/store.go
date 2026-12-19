@@ -109,6 +109,23 @@ func (t *Tx) Write(value json.RawMessage) error {
 	return nil
 }
 
+// LockBindings joins the session row to a pool admission. Unlike
+// Related, this row also has independent writers. Always lock the pool first.
+func (t *Tx) LockBindings(owner *Store) (json.RawMessage, error) {
+	if owner == nil || owner.db != t.db || owner.domain != t.domain || t.key != "pool/runtime" {
+		return nil, errors.New("invalid pool and session authority")
+	}
+	// A new authority may not have seen any binding writes yet.
+	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO wb2api_coordination_state(domain,key)
+		VALUES($1,'session/bindings') ON CONFLICT DO NOTHING`, t.domain); err != nil {
+		return nil, err
+	}
+	var raw []byte
+	err := t.tx.QueryRowContext(t.ctx, `SELECT value FROM wb2api_coordination_state
+		WHERE domain=$1 AND key='session/bindings' FOR UPDATE`, t.domain).Scan(&raw)
+	return raw, err
+}
+
 // Related records are serialized by the already-locked primary key. They
 // share its commit and rollback, including when an older client rewrites only
 // the primary record. Callers must reserve a distinct key for each companion.

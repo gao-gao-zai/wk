@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -216,4 +217,183 @@ func TestCachePinFullQueueAndPrimaryRelease(t *testing.T) {
 		t.Fatalf("queue full should not rotate: %v %v %q", acct != nil, err, second.queueReason)
 	}
 	awaitRouteQueue(t, p, "A", 0)
+}
+
+func TestCachePinSoftReservationUsesExecutableAlternatives(t *testing.T) {
+	for _, tc := range []struct {
+		name                                          string
+		queued, changeScope, removePin, revoke, tried bool
+	}{
+		{name: "ready primary"},
+		{name: "queued primary", queued: true},
+		{name: "scope changes but retains pin", queued: true, changeScope: true},
+		{name: "scope removes pin", queued: true, removePin: true},
+		{name: "scope revoked", queued: true, revoke: true},
+		{name: "tried pin", tried: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := routingPool()
+			p.SetMaxInFlight(3)
+			c := pinnedRouteFixture(t, p, 128, 32000)
+			if c.pinnedUID != "A" {
+				t.Fatal("strong B match did not retain existing binding")
+			}
+			hot := pool.RouteRequest{Tenant: "hot", Session: "other", Prefix: "prior"}
+			if p.PickAndAcquireByUIDForRoute("A", c.model, hot, nil, nil) == nil {
+				t.Fatal("could not seed hot reservation")
+			}
+			p.NoteRouteSuccess("A", hot, time.Second)
+			p.ReleaseRoute("A", hot)
+			holds := 2
+			if tc.queued {
+				holds++
+			}
+			for i := 0; i < holds; i++ {
+				if !p.Acquire("A") {
+					t.Fatal("could not occupy primary")
+				}
+			}
+			defer func() {
+				for i := 0; i < holds; i++ {
+					p.Release("A")
+				}
+				for _, state := range p.RoutingStates(c.model, nil) {
+					if state.InFlight != 0 || state.Waiting != 0 {
+						t.Error("leaked capacity or queue ticket")
+					}
+				}
+			}()
+			checks := 0
+			c.recheck = func() (map[string]bool, error) {
+				checks++
+				if checks == 2 && tc.queued {
+					p.Release("A")
+					holds--
+				}
+				if checks >= 2 {
+					if tc.revoke {
+						return nil, pool.ErrRouteScopeRevoked
+					}
+					if tc.removePin {
+						return map[string]bool{"B": true}, nil
+					}
+					if tc.changeScope {
+						return map[string]bool{"A": true}, nil
+					}
+				}
+				return nil, nil
+			}
+			var tried map[string]bool
+			if tc.tried {
+				tried = map[string]bool{"A": true}
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			acct, err := c.acquire(ctx, tried, nil)
+			if tc.revoke {
+				if !errors.Is(err, pool.ErrRouteScopeRevoked) || acct != nil {
+					t.Fatalf("revocation lost: account=%v err=%v", acct != nil, err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			} else if tc.removePin || tc.tried {
+				if acct != nil {
+					_ = c.release(acct.UID)
+					t.Fatal("used an excluded account or borrowed from pin")
+				}
+			} else {
+				if acct == nil || acct.UID != "A" {
+					t.Fatalf("non-executable B blocked reserved A: queue=%q", c.queueReason)
+				}
+				if err := c.release(acct.UID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if checks > 5 || c.lease.UID != "A" {
+				t.Fatalf("scope recheck loop or changed binding: checks=%d binding=%q", checks, c.lease.UID)
+			}
+		})
+	}
+}
+
+func TestCachePinSoftReservationShared(t *testing.T) {
+	dsn := os.Getenv("WB2API_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("isolated PostgreSQL required")
+	}
+	for _, queued := range []bool{false, true} {
+		t.Run(fmt.Sprintf("queued=%t", queued), func(t *testing.T) {
+			store, err := coordination.OpenPostgres(t.Context(), dsn, fmt.Sprintf("cache-pin-reserved/%d", time.Now().UnixNano()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			p := pool.New("")
+			p.SetMaxInFlight(3)
+			for _, uid := range []string{"A", "B"} {
+				p.Add(&auth.Auth{UID: uid, FilePath: "offline-" + uid + ".json"})
+				p.SetCredits(uid, 1000)
+			}
+			if err := p.EnableShared(t.Context(), store, "offline", func(string) (bool, error) { return true, nil }, true); err != nil {
+				t.Fatal(err)
+			}
+			c := pinnedRouteFixture(t, p, 128, 32000)
+			hot := pool.RouteRequest{Tenant: "hot", Session: "other", Prefix: "prior"}
+			acct, warm, err := p.AcquireShared(c.model, hot, nil, nil, "A", true)
+			if err != nil || acct == nil {
+				t.Fatal("could not seed hot reservation", err)
+			}
+			p.NoteRouteSuccess("A", hot, time.Second)
+			if err := p.ReleaseLease(warm); err != nil {
+				t.Fatal(err)
+			}
+			var holds []pool.Lease
+			defer func() {
+				for _, lease := range holds {
+					if err := p.ReleaseLease(lease); err != nil {
+						t.Error(err)
+					}
+				}
+				for _, state := range p.RoutingStates(c.model, nil) {
+					if state.InFlight != 0 || state.Waiting != 0 {
+						t.Error("leaked shared capacity or queue ticket")
+					}
+				}
+			}()
+			count := 2
+			if queued {
+				count++
+			}
+			for i := 0; i < count; i++ {
+				acct, lease, err := p.AcquireShared(c.model, pool.RouteRequest{}, nil, nil, "A", false)
+				if err != nil || acct == nil {
+					t.Fatal("could not occupy primary", err)
+				}
+				holds = append(holds, lease)
+			}
+			type result struct {
+				acct *auth.Auth
+				err  error
+			}
+			done := make(chan result, 1)
+			go func() {
+				acct, err := c.acquire(t.Context(), nil, nil)
+				done <- result{acct, err}
+			}()
+			if queued {
+				awaitRouteQueue(t, p, "A", 1)
+				if err := p.ReleaseLease(holds[len(holds)-1]); err != nil {
+					t.Fatal(err)
+				}
+				holds = holds[:len(holds)-1]
+			}
+			got := <-done
+			if got.err != nil || got.acct == nil || got.acct.UID != "A" {
+				t.Fatalf("non-executable B blocked reserved shared A: err=%v queue=%q", got.err, c.queueReason)
+			}
+			if err := c.release(got.acct.UID); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }
