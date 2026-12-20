@@ -513,6 +513,15 @@ func (s *sharedPool) restoreAt(p *Pool, r sharedState, sampledAt time.Time) {
 		}
 		v := account.State
 		e := &entry{a: a, credentialGeneration: account.CredentialGeneration, disableCause: v.DisableCause, policy: loadPolicy(v.Scheduling), label: v.Label, unknownCharges: v.UnknownCharges, chargeRevision: v.ChargeRevision, pendingGroups: v.PendingGroups, deleting: v.Deleting, credits: v.Credits, capacitySize: v.CapacitySize, capacityRemain: v.CapacityRemain, capacityUsed: v.CapacityUsed, cycleCapacitySize: v.CycleCapacitySize, cycleCapacityRemain: v.CycleCapacityRemain, cycleCapacityUsed: v.CycleCapacityUsed, creditUpdatedAt: v.CreditUpdatedAt, disabled: v.Disabled, reason: v.Reason, until: v.Until, coolKind: v.CoolKind, confirmedExhaustion: v.ConfirmedExhaustion, modelCooldowns: loadModelCooldownsAt(v.ModelCooldowns, sampledAt), successCount: v.SuccessCount, errTotal: v.ErrTotal, lastErr: v.LastErr, lastSuccess: v.LastSuccess, riskStrikes: v.RiskStrikes, authUntil: v.AuthUntil, spent: account.Spent, lastUsed: account.LastUsed, breakerUntil: account.BreakerUntil, fails: account.Fails, retryCount: account.RetryCount, authRecoveryID: account.RecoveryID, authRecovering: account.Recovering}
+		// During overlap an older member can omit the new field while
+		// releasing an unrelated lease. Retain evidence this member already
+		// saw only for the same credential, charge revision and live window.
+		// A legacy row alone never establishes credit exhaustion.
+		if old := p.byUID[uid]; !e.confirmedExhaustion && old != nil && old.confirmedExhaustion &&
+			old.a == a && old.chargeRevision == e.chargeRevision && old.coolKind == CoolHard &&
+			e.coolKind == CoolHard && old.until.Equal(e.until) && sampledAt.Before(e.until) {
+			e.confirmedExhaustion = true
+		}
 		e.firstAdmissionDeferred = account.FirstAdmissionDeferred
 		next[uid] = e
 	}

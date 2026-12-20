@@ -280,3 +280,34 @@ func TestSharedPoolCommitFailureStillFencesAndRestores(t *testing.T) {
 		})
 	}
 }
+
+func TestSharedCreditEvidenceAcrossLegacyWrite(t *testing.T) {
+	_, current, store, _ := sharedTestPools(t)
+	confirmed := func(want bool) {
+		t.Helper()
+		ok, err := current.ConfirmedExhaustionContext(t.Context(), "A", "m", nil)
+		if err != nil || ok != want {
+			t.Fatalf("confirmed=%t want=%t err=%v", ok, want, err)
+		}
+	}
+	legacyWrite := func(change func(*sharedAccount)) {
+		t.Helper()
+		updateSharedRuntime(t, store, func(s *sharedState) {
+			a := s.Accounts["A"]
+			a.State.ConfirmedExhaustion = false
+			change(&a)
+			s.Accounts["A"] = a
+		})
+	}
+	current.ConfirmCreditExhaustion("A")
+	legacyWrite(func(*sharedAccount) {})
+	confirmed(true)
+	legacyWrite(func(a *sharedAccount) { a.State.ChargeRevision++ })
+	confirmed(false)
+	current.ConfirmCreditExhaustion("A")
+	legacyWrite(func(a *sharedAccount) { a.State.Until = a.State.Until.Add(time.Second) })
+	confirmed(false)
+	current.ConfirmCreditExhaustion("A")
+	legacyWrite(func(a *sharedAccount) { a.CredentialGeneration++ })
+	confirmed(false)
+}
