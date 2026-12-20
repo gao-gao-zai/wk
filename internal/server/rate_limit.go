@@ -71,7 +71,10 @@ func rateLimitResetAt(body string, now time.Time) (time.Time, bool) {
 	if code != 6004 && !(strings.Contains(msg, "重置") || strings.Contains(lower, "reset")) {
 		return time.Time{}, false
 	}
+	return parseRateLimitResetTime(msg, now)
+}
 
+func parseRateLimitResetTime(msg string, now time.Time) (time.Time, bool) {
 	match := rateLimitResetPattern.FindStringSubmatch(msg)
 	if len(match) != 6 {
 		return time.Time{}, false

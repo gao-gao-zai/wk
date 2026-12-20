@@ -144,7 +144,8 @@ test('unknown providers stay readable and cannot inherit actions, credential fie
 test('the page inventory preserves every existing route and drives the entire menu', () => {
   const keys = navigationItems().flatMap(item => item.children || [item]).map(item => item.key);
   assert.deepEqual(keys, pages.map(page => page.key));
-  assert.equal(keys.length, 15); assert.equal(new Set(keys).size, 15);
+  assert.equal(keys.length, 16); assert.equal(new Set(keys).size, 16);
+  assert.ok(keys.includes('model-cycles'));
   for (const key of keys) assert.equal(sectionFromHash('#/' + key), key);
   assert.equal(sectionFromHash('#/missing'), 'dashboard');
   assert.equal(sectionFromHash('#/accounts-group'), 'dashboard');

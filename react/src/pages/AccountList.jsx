@@ -46,7 +46,7 @@ function Cooldown({ account }) {
   return seconds > 0 ? <Text type="secondary">{Math.floor(seconds / 60)} 分 {seconds % 60} 秒后重试</Text> : null;
 }
 
-export default function AccountList({ api, data, resources }) {
+export default function AccountList({ api, data, resources, onOpenModelCycles }) {
   const { message } = App.useApp();
   const resourceState = useConsoleResources(resources, ['accounts', 'groups']);
   const accountResource = resourceState.get('accounts'), groupResource = resourceState.get('groups');
@@ -215,7 +215,8 @@ export default function AccountList({ api, data, resources }) {
       {confirm?.action === 'groups' && <Space direction="vertical" style={{ width: '100%' }}><Select aria-label="分组操作方式" style={{ width: '100%' }} value={groupMode} onChange={value => { setGroupMode(value); setTargetGroups([]); }} options={[{ value: 'replace', label: '替换现有分组归属' }, { value: 'append', label: '追加分组' }, { value: 'remove', label: '移出指定分组' }]} /><Select aria-label="目标分组" mode="multiple" placeholder="选择兼容目标分组" style={{ width: '100%' }} value={targetGroups} onChange={setTargetGroups} options={compatibleGroups.map(group => ({ value: group.name, label: group.name + ' · ' + (group.region === 'all' ? '所有区域' : group.region === 'global' ? '海外版' : '中国区') }))} /><Text type="secondary">WorkBuddy 和小浣熊移出最后一组后回到 default，启停状态不变。码道禁止 default 和海外专用组，改组后须单独启用。</Text></Space>}
       <div className="account-target-preview">{confirm?.accounts.slice(0, 8).map(a => <div key={a.key}>{(providerNames[a.provider] || a.provider + '（只读）')} · {a.name} · {a.account_id}</div>)}{confirm?.accounts.length > 8 && <div>以及另外 {confirm.accounts.length - 8} 个账号</div>}</div>
     </Modal>
-    <Drawer title={detail ? providerNames[detail.provider] + ' · 账号详情' : '账号详情'} open={!!detailKey} onClose={() => { setDetailKey(null); setDetailData(null); }} width={650} rootClassName="account-drawer">
+    <Drawer title={detail ? providerNames[detail.provider] + ' · 账号详情' : '账号详情'} open={!!detailKey} onClose={() => { setDetailKey(null); setDetailData(null); }} width={650} rootClassName="account-drawer"
+      extra={detail?.provider === 'workbuddy' && detail.uid && onOpenModelCycles && <Button size="small" onClick={() => onOpenModelCycles(detail.uid)}>模型周期用量</Button>}>
       {detail ? <>
         {detail.provider === 'raccoon' && !detail.enabled && detail.disabled_reason === 'account_restricted' &&
           <Alert type="warning" showIcon message={providerAccountReason(detail)}

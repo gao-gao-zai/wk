@@ -1,0 +1,95 @@
+.model-cycle-card,
+.model-cycle-card .ant-card-body,
+.model-cycle-card .ant-table-wrapper {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.model-cycle-card .ant-tabs {
+  min-width: 0;
+}
+
+.model-cycle-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: flex-end;
+}
+
+.model-cycle-filters > label {
+  display: grid;
+  gap: 4px;
+  flex: 0 1 230px;
+  min-width: 0;
+}
+
+.model-cycle-filters .ant-select {
+  width: 100%;
+}
+
+.model-cycle-notes {
+  display: grid;
+  gap: 4px;
+  margin: 12px 0;
+}
+
+.model-cycle-lines {
+  display: grid;
+  gap: 2px;
+  line-height: 1.5;
+}
+
+.model-cycle-lines .ant-typography-secondary {
+  font-size: 12px;
+}
+
+.model-cycle-id {
+  overflow-wrap: anywhere;
+}
+
+.model-cycle-compare {
+  justify-self: start;
+  padding-inline: 0;
+}
+
+@media (max-width: 640px) {
+  .model-cycle-card .ant-card-body {
+    padding: 14px;
+  }
+
+  .model-cycle-filters > label {
+    flex: 1 1 155px;
+  }
+}
+
+.model-cycle-card .ant-table-cell {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Keep each account's usage together on a narrow screen. */
+@media (max-width: 760px) {
+  .model-cycle-card .ant-table-content table {
+    width: 100% !important;
+    table-layout: auto !important;
+  }
+  .model-cycle-card .ant-table-content :is(colgroup, thead, .ant-table-measure-row) {
+    display: none;
+  }
+  .model-cycle-card .ant-table-row {
+    display: block;
+    border: 1px solid #e4e9f1;
+    border-radius: 10px;
+    margin-bottom: 12px;
+  }
+  .model-cycle-card .ant-table-row > td.ant-table-cell {
+    display: grid;
+    grid-template-columns: 6.5rem minmax(0, 1fr);
+    text-align: left !important;
+    gap: 4px;
+  }
+  .model-cycle-card .ant-table-row > td::before {
+    content: attr(data-label);
+    font-size: 13px;
+    color: #667085;
+  }
+}

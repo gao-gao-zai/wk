@@ -467,6 +467,7 @@ func metricsSnapshot() map[string]any {
 // 并记录首个 data 帧的 TTFB；原始字节原样返回给下游透传。
 // 注意：不做 rune 估算，token 数一律采信上游 usage。
 type chatStatsReader struct {
+	modelLimit       workBuddyModelLimitObservation
 	liveTraffic      *traffic.Tracker
 	cacheKnown       bool
 	r                io.Reader
@@ -516,14 +517,19 @@ func (s *chatStatsReader) ResponseID() string           { return s.responseID }
 
 // parseSSELine 解析一行 "data: {...}"：首帧记 TTFB，含 usage 时采信精确 completion_tokens。
 func (s *chatStatsReader) parseSSELine(line string) {
-	if s.finished {
-		return
-	}
 	line = strings.TrimRight(line, "\r\n")
 	if !strings.HasPrefix(line, "data:") {
 		return
 	}
 	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	// A read can contain more than one error frame. Observe each frame even
+	// after the first one has closed the request's usage statistics.
+	if s.modelLimit.store != nil && strings.Contains(payload, "6004") {
+		s.modelLimit.observe([]byte(payload), false)
+	}
+	if s.finished {
+		return
+	}
 	if payload == "[DONE]" {
 		s.finished, s.sawSentinel = true, true
 		return

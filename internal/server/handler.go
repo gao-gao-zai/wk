@@ -463,6 +463,7 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("GET /stats", h.withAuth(h.stats))
 	h.mux.HandleFunc("GET /admin/traffic", h.withFrontend(h.trafficStats))
+	h.mux.HandleFunc("GET /admin/model-cycles", h.withFrontend(h.modelCycles))
 	h.mux.HandleFunc("GET /admin/traffic/live", h.withFrontend(h.trafficStream))
 	h.mux.HandleFunc("GET /requests", h.withAuth(h.requests))
 	h.mux.HandleFunc("GET /v1/requests", h.withAuth(h.requests))

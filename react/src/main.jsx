@@ -36,6 +36,7 @@ function Console() {
   const auth = useAdminSession();
   const { api, headers, resources, locked, lock: onUnauthorized } = auth;
   const [activeSection, setActiveSection] = useState(() => sectionFromHash());
+  const [modelCycleSelection, setModelCycleSelection] = useState(null);
   const [dashboardWindow, setDashboardWindow] = useState('24h');
   const resourceState = useConsoleResources(resources, pageResources(activeSection), !locked);
   // Do not turn an unavailable status snapshot into a confirmed empty pool.
@@ -69,13 +70,21 @@ function Console() {
   }, [auth.receipt, message]);
 
   const { title: pageTitle, description: pageDescription } = pageRegistry[activeSection];
+  const selectSection = ({ key }) => {
+    if (key === 'model-cycles' && key !== activeSection) setModelCycleSelection(null);
+    setActiveSection(key);
+  };
+  const openModelCycles = uid => {
+    setModelCycleSelection({ uid, generation: auth.generation });
+    setActiveSection('model-cycles');
+  };
 
   return (
     <ConsoleResourcesContext.Provider value={resources}>
     <Layout style={{ minHeight: '100vh' }}>
         <Sider breakpoint="lg" collapsedWidth="0" zeroWidthTriggerStyle={{ top: 16 }}>
           <div style={{ color: '#172033', fontSize: 18, fontWeight: 700, padding: '22px 20px' }}>WorkBuddy<span style={{ color: '#356ae6' }}>2API</span></div>
-          <Menu theme="light" mode="inline" selectedKeys={[activeSection]} items={menuItems} onClick={({ key }) => setActiveSection(key)} />
+          <Menu theme="light" mode="inline" selectedKeys={[activeSection]} items={menuItems} onClick={selectSection} />
         </Sider>
         <Layout>
           <Header className="console-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 26px' }}>
@@ -119,7 +128,8 @@ function Console() {
               onToggleGrowthTasks={checked => settings.saveScheduleToggle('autoenroll_growth_tasks', checked)}
               enabled={!locked} onUnauthorized={onUnauthorized} actions={settings}
               dashboard={dashboard} dashboardWindow={dashboardWindow} setDashboardWindow={setDashboardWindow} onOpenRequests={() => setActiveSection('requests')}
-              onOpenPromptGuard={() => setActiveSection('prompt-guard')} />}
+              onOpenPromptGuard={() => setActiveSection('prompt-guard')} onOpenModelCycles={openModelCycles}
+              initialAccountUID={modelCycleSelection?.generation === auth.generation ? modelCycleSelection?.uid : undefined} />}
 
           </Content>
         </Layout>

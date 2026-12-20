@@ -61,6 +61,10 @@ func OpenPostgres(dsn string, maxOpenConns, maxIdleConns int, connMaxLifetime, c
 		db.Close()
 		return nil, err
 	}
+	if err := initCycles(ctx, db, true); err != nil {
+		db.Close()
+		return nil, err
+	}
 	s := &PostgresStore{db: db}
 	s.SetRetention(Retention{}) // orDefault → 旧默认 1 万条
 	return s, nil
@@ -126,7 +130,7 @@ func initPostgresSchema(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, `ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS account_region TEXT NOT NULL DEFAULT ''`); err != nil {
 		return fmt.Errorf("migrate postgres request_logs region: %w", err)
 	}
-	for _, definition := range []string{"upstream_attempts INTEGER NOT NULL DEFAULT 0", "queue_wait_millis BIGINT NOT NULL DEFAULT 0"} {
+	for _, definition := range []string{"upstream_attempts INTEGER NOT NULL DEFAULT 0", "queue_wait_millis BIGINT NOT NULL DEFAULT 0", "cycle_start BIGINT NOT NULL DEFAULT 0"} {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS `+definition); err != nil {
 			return fmt.Errorf("migrate postgres request attempts: %w", err)
 		}
@@ -228,7 +232,7 @@ func (s *PostgresStore) AddCredit(consumed float64, source string) error {
 func (s *PostgresStore) RecordRequest(record RequestRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := insertRequestPostgres(s.db, record, s.requestWrites+1, s.RetentionPolicy())
+	err := insertRequestPostgres(s.db, record, nil, s.requestWrites+1, s.RetentionPolicy())
 	if err == nil {
 		s.requestWrites++
 	}
@@ -246,7 +250,7 @@ func (s *PostgresStore) RecordCompletion(delta Snapshot, record RequestRecord) e
 	if err = addDeltaPostgres(tx, delta); err != nil {
 		return err
 	}
-	if err = insertRequestPostgres(tx, record, s.requestWrites+1, s.RetentionPolicy()); err != nil {
+	if err = insertRequestPostgres(tx, record, cycleArgs(record, delta.LastRequestUnix), s.requestWrites+1, s.RetentionPolicy()); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err == nil {
@@ -266,10 +270,12 @@ func (s *PostgresStore) ReconcileRequestCredit(id string, credit float64) error 
 		return err
 	}
 	defer tx.Rollback()
+	var uid, model string
+	var start int64
 	var old float64
 	var source string
 	var logID int64
-	err = tx.QueryRow(`SELECT log_id, credits_consumed, credit_source FROM request_logs WHERE id=$1 AND model NOT LIKE 'raccoon/%' AND model NOT LIKE 'codearts/%' ORDER BY log_id DESC LIMIT 1 FOR UPDATE`, id).Scan(&logID, &old, &source)
+	err = tx.QueryRow(`SELECT log_id, credits_consumed, credit_source,account_uid,model,cycle_start FROM request_logs WHERE id=$1 AND model NOT LIKE 'raccoon/%' AND model NOT LIKE 'codearts/%' ORDER BY log_id DESC LIMIT 1 FOR UPDATE`, id).Scan(&logID, &old, &source, &uid, &model, &start)
 	if err == sql.ErrNoRows {
 		return nil
 	}
@@ -291,23 +297,39 @@ func (s *PostgresStore) ReconcileRequestCredit(id string, credit float64) error 
 	if err = addDeltaPostgres(tx, delta); err != nil {
 		return err
 	}
+	if err = correctCycle(tx, true, uid, model, start, source, old, credit); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(`UPDATE request_logs SET credits_consumed=$1, credit_source='upstream' WHERE log_id=$2`, credit, logID); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func insertRequestPostgres(db postgresExecutor, record RequestRecord, writes int, retention Retention) error {
-	_, err := db.Exec(`INSERT INTO request_logs(
+const pgRequestInsert = `INSERT INTO request_logs(
 		id, created_at, route, model, mode, status, account_uid, account_region, requested_output_tokens,
 		input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
 		tool_calls, ttfb_millis, latency_millis, credits_consumed, credit_source,
-		passthrough, error_code, error_message, upstream_attempts, queue_wait_millis
-	) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`,
-		record.ID, record.CreatedAt, record.Route, record.Model, record.Mode, record.Status, record.AccountUID, record.AccountRegion, record.RequestedOutputTokens,
+		passthrough, error_code, error_message, upstream_attempts, queue_wait_millis,cycle_start
+	) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,`
+
+// Compose once instead of allocating the full SQL string for every completion.
+var pgCycleRequestInsert = pgCyclePrefix + pgRequestInsert + "(SELECT started_at FROM cycle))"
+
+func insertRequestPostgres(db postgresExecutor, record RequestRecord, usage []any, writes int, retention Retention) error {
+	args := append(make([]any, 0, 24+len(usage)), record.ID, record.CreatedAt, record.Route, record.Model, record.Mode, record.Status, record.AccountUID, record.AccountRegion, record.RequestedOutputTokens,
 		record.InputTokens, record.OutputTokens, record.TotalTokens, record.CacheReadTokens, record.CacheWriteTokens,
 		record.ToolCalls, record.TTFBMillis, record.LatencyMillis, record.CreditsConsumed, record.CreditSource,
 		record.Passthrough, record.ErrorCode, record.ErrorMessage, record.UpstreamAttempts, record.QueueWaitMillis)
+	stmt := pgRequestInsert + "0)"
+	if usage != nil {
+		stmt = pgCycleRequestInsert
+		args = append(args, usage...)
+	}
+	_, err := db.Exec(stmt, args...)
+	if err == nil && writes%4096 == 0 {
+		err = pruneCycles(db, true)
+	}
 	if err == nil && writes%100 == 0 {
 		err = trimRequestLogsPostgres(db, retention)
 	}

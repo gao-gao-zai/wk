@@ -267,13 +267,17 @@ func Open(path string, retention ...Retention) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	for _, definition := range []string{"upstream_attempts INTEGER NOT NULL DEFAULT 0", "queue_wait_millis INTEGER NOT NULL DEFAULT 0"} {
+	for _, definition := range []string{"upstream_attempts INTEGER NOT NULL DEFAULT 0", "queue_wait_millis INTEGER NOT NULL DEFAULT 0", "cycle_start INTEGER NOT NULL DEFAULT 0"} {
 		if _, err := db.Exec(`ALTER TABLE request_logs ADD COLUMN ` + definition); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 			db.Close()
 			return nil, err
 		}
 	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS request_logs_created_at_idx ON request_logs(created_at DESC)`); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := initCycles(ctx, db, false); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -422,7 +426,7 @@ func (s *Store) AddCredit(consumed float64, source string) error {
 func (s *Store) RecordRequest(record RequestRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := insertRequest(s.db, record, s.requestWrites+1, s.RetentionPolicy())
+	err := insertRequest(s.db, record, nil, s.requestWrites+1, s.RetentionPolicy())
 	if err == nil {
 		s.requestWrites++
 	}
@@ -443,7 +447,7 @@ func (s *Store) RecordCompletion(delta Snapshot, record RequestRecord) error {
 	if err = addDelta(tx, delta); err != nil {
 		return err
 	}
-	if err = insertRequest(tx, record, s.requestWrites+1, s.RetentionPolicy()); err != nil {
+	if err = insertRequest(tx, record, cycleArgs(record, delta.LastRequestUnix), s.requestWrites+1, s.RetentionPolicy()); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err == nil {
@@ -465,9 +469,11 @@ func (s *Store) ReconcileRequestCredit(id string, credit float64) error {
 		return err
 	}
 	defer tx.Rollback()
+	var uid, model string
+	var start int64
 	var old float64
 	var source string
-	err = tx.QueryRow(`SELECT credits_consumed, credit_source FROM request_logs WHERE id=? AND model NOT LIKE 'raccoon/%' AND model NOT LIKE 'codearts/%' ORDER BY log_id DESC LIMIT 1`, id).Scan(&old, &source)
+	err = tx.QueryRow(`SELECT credits_consumed, credit_source,account_uid,model,cycle_start FROM request_logs WHERE id=? AND model NOT LIKE 'raccoon/%' AND model NOT LIKE 'codearts/%' ORDER BY log_id DESC LIMIT 1`, id).Scan(&old, &source, &uid, &model, &start)
 	if err == sql.ErrNoRows {
 		return nil
 	}
@@ -487,6 +493,9 @@ func (s *Store) ReconcileRequestCredit(id string, credit float64) error {
 		delta.CreditsUpstream = credit
 	}
 	if err = addDelta(tx, delta); err != nil {
+		return err
+	}
+	if err = correctCycle(tx, false, uid, model, start, source, old, credit); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(`UPDATE request_logs SET credits_consumed=?, credit_source='upstream' WHERE log_id=(SELECT log_id FROM request_logs WHERE id=? AND model NOT LIKE 'raccoon/%' AND model NOT LIKE 'codearts/%' ORDER BY log_id DESC LIMIT 1)`, credit, id); err != nil {
@@ -509,18 +518,27 @@ func (s *Store) RetentionPolicy() Retention {
 	return Retention{}
 }
 
-func insertRequest(db metricsExecutor, record RequestRecord, writes int, retention Retention) error {
+func insertRequest(db metricsExecutor, record RequestRecord, usage []any, writes int, retention Retention) error {
+	var start int64
+	if usage != nil {
+		if err := db.QueryRow(bindCycle(false, cycleUpsert), usage...).Scan(&start); err != nil {
+			return err
+		}
+	}
 	_, err := db.Exec(`INSERT INTO request_logs(
 		id, created_at, route, model, mode, status, account_uid, account_region, requested_output_tokens,
 		input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
 		tool_calls, ttfb_millis, latency_millis, credits_consumed, credit_source,
-		passthrough, error_code, error_message, upstream_attempts, queue_wait_millis
-	) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		passthrough, error_code, error_message, upstream_attempts, queue_wait_millis,cycle_start
+	) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		record.ID, record.CreatedAt, record.Route, record.Model, record.Mode, record.Status, record.AccountUID, record.AccountRegion, record.RequestedOutputTokens,
 		record.InputTokens, record.OutputTokens, record.TotalTokens, record.CacheReadTokens, record.CacheWriteTokens,
 		record.ToolCalls, record.TTFBMillis, record.LatencyMillis, record.CreditsConsumed, record.CreditSource,
-		boolInt(record.Passthrough), record.ErrorCode, record.ErrorMessage, record.UpstreamAttempts, record.QueueWaitMillis,
+		boolInt(record.Passthrough), record.ErrorCode, record.ErrorMessage, record.UpstreamAttempts, record.QueueWaitMillis, start,
 	)
+	if err == nil && writes%4096 == 0 {
+		err = pruneCycles(db, false)
+	}
 	if err == nil && writes%100 == 0 {
 		err = trimRequestLogs(db, retention)
 	}

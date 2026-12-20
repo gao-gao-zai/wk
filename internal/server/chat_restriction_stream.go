@@ -30,6 +30,10 @@ func (r *chatReadError) Read([]byte) (int, error) { return 0, r.err }
 // immediately replayed. Only JSON responses may wait beyond their first line.
 // All consumed bytes and read errors are replayed when no denial is found.
 func inspectFirstChatRestriction(body io.ReadCloser, contentType string) (io.ReadCloser, []byte) {
+	return inspectFirstWorkBuddyResponse(body, contentType, workBuddyModelLimitObservation{})
+}
+
+func inspectFirstWorkBuddyResponse(body io.ReadCloser, contentType string, modelLimit workBuddyModelLimitObservation) (io.ReadCloser, []byte) {
 	// Bound the underlying reader, including bufio's read-ahead. Replay joins
 	// the original body again after this budget, so oversized input is intact.
 	br := bufio.NewReader(io.LimitReader(body, maxRestrictionFrameBytes+1))
@@ -62,8 +66,11 @@ func inspectFirstChatRestriction(body io.ReadCloser, contentType string) (io.Rea
 				prefix = append(prefix, rest...)
 				trimmed = bytes.TrimSpace(prefix)
 			}
-			if len(prefix) <= maxRestrictionFrameBytes && upstream.IsAccountRestriction(string(trimmed)) {
-				return body, append([]byte(nil), trimmed...)
+			if len(prefix) <= maxRestrictionFrameBytes {
+				modelLimit.observe(trimmed, false)
+				if upstream.IsAccountRestriction(string(trimmed)) {
+					return body, append([]byte(nil), trimmed...)
+				}
 			}
 		}
 		if err != nil && err != io.EOF {

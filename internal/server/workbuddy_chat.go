@@ -56,6 +56,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 	output.bindStat(st)
 
 	tried := map[string]bool{}
+	modelLimitStore, _ := h.cfg.MetricsStore.(workBuddyModelLimitStore)
 	var lastErr error
 	var lastKind upstream.ErrKind
 
@@ -383,7 +384,9 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			writeOpenAIError(w, st.status, code, code)
 			return
 		}
+		modelLimit := workBuddyModelLimitObservation{store: modelLimitStore, uid: acct.UID, model: st.model}
 		if status >= 400 {
+			modelLimit.observe(respBody, true)
 			if h.cfg.PromptGuard != nil && promptguard.IsBlocked(status, respBody) {
 				h.capturePrompt(routeModel, acct.UID, body, bodyDoc, scopeFromRequest(r), scopeAllow)
 			}
@@ -488,7 +491,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			rc = &promptErrorReader{ReadCloser: rc, blocked: func() { h.capturePrompt(routeModel, acct.UID, body, bodyDoc, scopeFromRequest(r), scopeAllow) }}
 		}
 		var firstDenial []byte
-		rc, firstDenial = inspectFirstChatRestriction(rc, upstreamHeaders.Get("Content-Type"))
+		rc, firstDenial = inspectFirstWorkBuddyResponse(rc, upstreamHeaders.Get("Content-Type"), modelLimit)
 		if firstDenial != nil {
 			rc.Close()
 			if credit, ok := workBuddyResponseCredit(firstDenial); ok {
@@ -518,6 +521,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			st.status = http.StatusOK
 			w = output.chatWriter(w, passthrough)
 			stats := newChatStatsReaderSince(rc, st.start)
+			stats.modelLimit = modelLimit
 			stats.liveTraffic = h.cfg.Traffic
 			streamErr := upstream.NewChatOutput(bodyDoc, upstreamHeaderID).Stream(w, stats, passthrough)
 			st.rawTerminal = stats.rawOutcome()
@@ -561,6 +565,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			return
 		}
 		aggregateStats := newChatStatsReaderSince(rc, st.start)
+		aggregateStats.modelLimit = modelLimit
 		aggregateStats.liveTraffic = h.cfg.Traffic
 		resp, err := upstream.NewChatOutput(bodyDoc, upstreamHeaderID).Aggregate(aggregateStats)
 		st.workBuddyTiming.firstFrame(st.start, aggregateStats.TTFB())
