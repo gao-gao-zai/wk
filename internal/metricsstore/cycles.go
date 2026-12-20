@@ -66,6 +66,16 @@ func initCycles(ctx context.Context, db *sql.DB, pg bool) error {
 		"CREATE INDEX IF NOT EXISTS model_cycles_end_idx ON model_cycles(ends_at)",
 		"CREATE TABLE IF NOT EXISTS model_limits (event_id " + id + ", observed_at BIGINT NOT NULL," + cycleFields + ")",
 		"CREATE INDEX IF NOT EXISTS model_limits_time_idx ON model_limits(observed_at,event_id)",
+		`CREATE TABLE IF NOT EXISTS model_forecast_settings (
+			model TEXT NOT NULL PRIMARY KEY,
+			daily_tokens BIGINT NOT NULL CHECK (daily_tokens >= 0),
+			input_rate DOUBLE PRECISION,
+			cached_rate DOUBLE PRECISION,
+			output_rate DOUBLE PRECISION,
+			CHECK ((input_rate IS NULL AND cached_rate IS NULL AND output_rate IS NULL)
+				OR (input_rate IS NOT NULL AND cached_rate IS NOT NULL AND output_rate IS NOT NULL
+					AND input_rate >= 0 AND cached_rate >= 0 AND output_rate >= 0))
+		)`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("create model cycle schema: %w", err)
@@ -119,7 +129,13 @@ func cycleArgs(r RequestRecord, at int64) []any {
 	default:
 		unknown = 1
 	}
-	return []any{r.AccountUID, r.Model, at, r.TotalTokens, r.CacheReadTokens, r.OutputTokens, upstream, estimate, unknown}
+	total := r.TotalTokens
+	if total == 0 && r.InputTokens >= 0 && r.OutputTokens >= 0 {
+		if sum := r.InputTokens + r.OutputTokens; sum > 0 {
+			total = sum
+		}
+	}
+	return []any{r.AccountUID, r.Model, at, total, r.CacheReadTokens, r.OutputTokens, upstream, estimate, unknown}
 }
 
 func bindCycle(pg bool, stmt string) string {
@@ -129,11 +145,11 @@ func bindCycle(pg bool, stmt string) string {
 	return strings.ReplaceAll(stmt, "$", "?")
 }
 
-// Keep request insert parameters 1..24 unchanged in the PostgreSQL CTE.
+// Cycle parameters follow the request insert arguments in the PostgreSQL CTE.
 var pgCyclePrefix = func() string {
 	q := cycleUpsert
 	for i := 9; i >= 1; i-- {
-		q = strings.ReplaceAll(q, fmt.Sprintf("$%d", i), fmt.Sprintf("@%d", 24+i))
+		q = strings.ReplaceAll(q, fmt.Sprintf("$%d", i), fmt.Sprintf("@%d", pgRequestArgCount+i))
 	}
 	return "WITH cycle AS (" + strings.ReplaceAll(q, "@", "$") + ") "
 }()

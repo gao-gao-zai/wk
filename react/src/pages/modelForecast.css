@@ -1,0 +1,45 @@
+.forecast .model-cycle-filters > label {
+  flex: 1 1 156px;
+  max-width: 226px;
+}
+
+.forecast .ant-input-number,
+.forecast-form .ant-input-number {
+  width: 100%;
+}
+
+.forecast-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 12px;
+  margin: 18px 0;
+}
+
+.forecast-summary > div {
+  display: grid;
+  gap: 4px;
+  padding: 14px 16px;
+  border: 1px solid rgba(128, 144, 168, .28);
+  border-radius: 10px;
+}
+
+.forecast-summary strong {
+  font-size: 22px;
+  font-variant-numeric: tabular-nums;
+}
+
+.forecast-summary span:last-child {
+  font-size: 12px;
+  opacity: .75;
+}
+
+.forecast-form,
+.forecast-form > label:not(.ant-checkbox-wrapper) {
+  display: grid;
+  gap: 8px;
+}
+
+.forecast-form {
+  gap: 16px;
+  margin: 18px 0;
+}

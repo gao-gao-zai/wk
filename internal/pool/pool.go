@@ -66,6 +66,7 @@ type Status struct {
 	DisableCause        string                   `json:"-"`
 	UnknownCharges      int                      `json:"unknown_charges,omitempty"`
 	HasRefresh          bool                     `json:"-"`
+	Unattached          bool                     `json:"-"` // shared credential is unavailable to this member
 	PendingGroups       []string                 `json:"-"`
 	Deleting            bool                     `json:"deletion_pending,omitempty"`
 	UID                 string                   `json:"uid"`
@@ -1794,13 +1795,14 @@ func (p *Pool) List() []Status {
 }
 
 func (p *Pool) statusOf(uid string, e *entry) Status {
-	return p.statusOfAt(uid, e, time.Now())
+	return p.statusOfAt(uid, e, time.Now(), p.SharedEnabled())
 }
 
-func (p *Pool) statusOfAt(uid string, e *entry, now time.Time) Status {
+func (p *Pool) statusOfAt(uid string, e *entry, now time.Time, shared bool) Status {
 	credential := e.a.Snapshot()
 	st := Status{
 		DisableCause: e.disableCause, Scheduling: e.policy.Clone(), Label: e.label, PolicyRevision: e.policyRevision(uid), UnknownCharges: e.unknownCharges, HasRefresh: credential.RefreshToken != "", PendingGroups: append([]string(nil), e.pendingGroups...), Deleting: e.deleting,
+		Unattached:          shared && credential.FilePath == "",
 		UID:                 uid,
 		Nickname:            credential.Nickname,
 		Region:              e.a.Region(),

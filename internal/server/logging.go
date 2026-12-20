@@ -67,6 +67,7 @@ type RequestLog struct {
 	OutputTokens          int64   `json:"output_tokens"`
 	TotalTokens           int64   `json:"total_tokens"`
 	CacheReadTokens       int64   `json:"cache_read_tokens"`
+	CacheReadKnown        bool    `json:"-"`
 	CacheWriteTokens      int64   `json:"cache_write_tokens"`
 	ToolCalls             int64   `json:"tool_calls"`
 	TTFBMillis            int64   `json:"ttfb_millis"`
@@ -375,6 +376,7 @@ func (s *chatStat) done() {
 			OutputTokens:          int64(outputTokens),
 			TotalTokens:           int64(s.totalTokens),
 			CacheReadTokens:       int64(s.cacheRead),
+			CacheReadKnown:        s.trafficCacheKnown,
 			CacheWriteTokens:      int64(s.cacheWrite),
 			ToolCalls:             int64(s.toolCalls),
 			TTFBMillis:            s.ttfb.Milliseconds(),

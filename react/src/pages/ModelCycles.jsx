@@ -4,10 +4,12 @@ import { ReloadOutlined } from '@ant-design/icons';
 import { createLatestQuery } from '../lib/consoleState';
 import { cycleEndLabel, modelCyclesPath } from '../lib/modelCycles';
 import './modelCycles.css';
+import ModelForecast from './ModelForecast';
 
 const { Text } = Typography;
 const tabs = [
   { key: 'current', label: '当前周期' },
+  { key: 'forecast', label: '余量预测' },
   { key: 'limits', label: '6004 对照' },
   { key: 'history', label: '周期历史' },
 ];
@@ -54,6 +56,7 @@ export default function ModelCycles({ api, accounts = [], initialAccountUID = ''
   const path = modelCyclesPath({ view, accountUID, model, page, pageSize, firstOnly });
   const queryKey = `${path}:${revision}`;
   useEffect(() => {
+    if (view === 'forecast') return;
     void loader.load(queryKey, async signal => {
       const body = await api(path, { signal, cache: 'no-store' });
       if (!Array.isArray(body?.items) || !Array.isArray(body?.models) || !Number.isInteger(body?.total)) {
@@ -62,7 +65,7 @@ export default function ModelCycles({ api, accounts = [], initialAccountUID = ''
       return body;
     });
     return () => loader.cancel();
-  }, [api, loader, path, queryKey]);
+  }, [api, loader, path, queryKey, view]);
 
   const result = request?.key === queryKey ? request : null;
   const data = result?.data;
@@ -132,6 +135,7 @@ export default function ModelCycles({ api, accounts = [], initialAccountUID = ''
 
   return <Card className="model-cycle-card">
     <Tabs activeKey={view} items={tabs} onChange={key => { setView(key); setPage(1); }} />
+    {view === 'forecast' ? <ModelForecast api={api} /> : <>
     <div className="model-cycle-filters">
       <label htmlFor="model-cycle-account">账号
         <Select id="model-cycle-account" showSearch allowClear placeholder="全部账号"
@@ -166,5 +170,6 @@ export default function ModelCycles({ api, accounts = [], initialAccountUID = ''
       } : false}
       locale={{ emptyText: loading ? '正在加载…' : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE}
         description={result?.error ? '周期用量暂不可用' : '当前筛选没有相关记录'} /> }} />
+    </>}
   </Card>;
 }

@@ -18,14 +18,29 @@ func TestReadDisplayLocalUsesOneSample(t *testing.T) {
 	p.SetCredits("display", 1000)
 	p.SetMaxInFlight(2)
 	out, err := p.ReadDisplay(t.Context(), " m ")
-	if err != nil || len(out.Accounts) != 1 || out.Total != 1 || out.Healthy != 1 || out.Capacity.Model != "m" || out.Capacity.AvailableSlots != 2 || out.SampledAt.IsZero() {
+	if err != nil || len(out.Accounts) != 1 || out.Accounts[0].Unattached || out.Total != 1 || out.Healthy != 1 || out.Capacity.Model != "m" || out.Capacity.AvailableSlots != 2 || out.SampledAt.IsZero() {
 		t.Fatalf("inconsistent local display: %+v %v", out, err)
 	}
 	sampled := time.Now()
 	p.byUID["display"].until = sampled.Add(1500 * time.Millisecond)
-	view := p.displayLocked("m", 17, sampled)
+	view := p.displayLocked("m", 17, sampled, false)
 	if view.Accounts[0].CoolRemaining != 2 || view.Accounts[0].Cooling != true || view.Cooling != 1 || view.Capacity.HealthyAccounts != 0 || view.Revision != 17 || !view.SampledAt.Equal(sampled) {
 		t.Fatal("projection fields used different sample times")
+	}
+}
+
+func TestReadDisplaySharedFlagsUnattachedCredentials(t *testing.T) {
+	_, p, _, _ := sharedTestPools(t)
+	attached, err := p.ReadDisplay(t.Context(), "")
+	if err != nil || len(attached.Accounts) != 1 || attached.Accounts[0].Unattached {
+		t.Fatalf("attached shared account unavailable in display: %+v %v", attached, err)
+	}
+	p.mu.local.Lock()
+	p.byUID["A"].a = &auth.Auth{UID: "A"}
+	p.mu.local.Unlock()
+	unattached, err := p.ReadDisplay(t.Context(), "")
+	if err != nil || len(unattached.Accounts) != 1 || !unattached.Accounts[0].Unattached {
+		t.Fatalf("missing shared credential reported as attached: %+v %v", unattached, err)
 	}
 }
 

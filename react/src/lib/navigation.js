@@ -3,7 +3,7 @@
 export const pages = [
   { key: 'dashboard', icon: 'DashboardOutlined', label: '仪表盘', title: '运营概览', description: '实时监控每秒更新。下方请求日志汇总每轮查询结束 30 秒后刷新。' },
   { key: 'traffic', icon: 'ThunderboltOutlined', label: '流量统计', title: '实时监控与流量统计', description: '查看全站实时曲线，按账号、API key、分组和代理核对请求用量。' },
-  { key: 'model-cycles', icon: 'BarChartOutlined', label: '模型周期用量', description: '查看账号各模型的当前用量，跨账号对照 6004 触发记录，追溯已结束的周期。' },
+  { key: 'model-cycles', icon: 'BarChartOutlined', label: '模型周期用量', description: '比较不同缓存率下的剩余 token 和预计可用时间，查看账号用量、6004 限流和历史周期。' },
   { key: 'pool', icon: 'TeamOutlined', label: '账号管理', description: '统一管理账号池，支持多选、批量操作、分组与加密迁移。' },
   { key: 'collection', icon: 'CloudServerOutlined', label: '采集中心', title: '上游采集中心', description: '查看采集进度、失败原因与历史记录，配置并发、速率和刷新周期。' },
   { key: 'models', icon: 'ApiOutlined', label: '模型目录', title: '模型与请求', description: '查看当前可用的上游模型。' },

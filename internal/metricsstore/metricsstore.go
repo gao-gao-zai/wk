@@ -54,6 +54,7 @@ type RequestRecord struct {
 	OutputTokens          int64   `json:"output_tokens"`
 	TotalTokens           int64   `json:"total_tokens"`
 	CacheReadTokens       int64   `json:"cache_read_tokens"`
+	CacheReadKnown        bool    `json:"-"`
 	CacheWriteTokens      int64   `json:"cache_write_tokens"`
 	ToolCalls             int64   `json:"tool_calls"`
 	TTFBMillis            int64   `json:"ttfb_millis"`
@@ -267,7 +268,12 @@ func Open(path string, retention ...Retention) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	for _, definition := range []string{"upstream_attempts INTEGER NOT NULL DEFAULT 0", "queue_wait_millis INTEGER NOT NULL DEFAULT 0", "cycle_start INTEGER NOT NULL DEFAULT 0"} {
+	for _, definition := range []string{
+		"upstream_attempts INTEGER NOT NULL DEFAULT 0",
+		"queue_wait_millis INTEGER NOT NULL DEFAULT 0",
+		"cycle_start INTEGER NOT NULL DEFAULT 0",
+		"cache_read_known INTEGER NOT NULL DEFAULT 0",
+	} {
 		if _, err := db.Exec(`ALTER TABLE request_logs ADD COLUMN ` + definition); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 			db.Close()
 			return nil, err
@@ -529,12 +535,12 @@ func insertRequest(db metricsExecutor, record RequestRecord, usage []any, writes
 		id, created_at, route, model, mode, status, account_uid, account_region, requested_output_tokens,
 		input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
 		tool_calls, ttfb_millis, latency_millis, credits_consumed, credit_source,
-		passthrough, error_code, error_message, upstream_attempts, queue_wait_millis,cycle_start
-	) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		passthrough, error_code, error_message, upstream_attempts, queue_wait_millis, cycle_start, cache_read_known
+	) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		record.ID, record.CreatedAt, record.Route, record.Model, record.Mode, record.Status, record.AccountUID, record.AccountRegion, record.RequestedOutputTokens,
 		record.InputTokens, record.OutputTokens, record.TotalTokens, record.CacheReadTokens, record.CacheWriteTokens,
 		record.ToolCalls, record.TTFBMillis, record.LatencyMillis, record.CreditsConsumed, record.CreditSource,
-		boolInt(record.Passthrough), record.ErrorCode, record.ErrorMessage, record.UpstreamAttempts, record.QueueWaitMillis, start,
+		boolInt(record.Passthrough), record.ErrorCode, record.ErrorMessage, record.UpstreamAttempts, record.QueueWaitMillis, start, boolInt(record.CacheReadKnown),
 	)
 	if err == nil && writes%4096 == 0 {
 		err = pruneCycles(db, false)
@@ -584,7 +590,7 @@ func (s *Store) QueryRequests(filter RequestFilter) ([]RequestRecord, error) {
 	where, args := requestFilterWhere(filter, "?")
 	rows, err := s.db.Query(`SELECT id, created_at, route, model, mode, status, account_uid, account_region, requested_output_tokens,
 		input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
-		tool_calls, ttfb_millis, latency_millis, credits_consumed, credit_source, passthrough, error_code, error_message, upstream_attempts, queue_wait_millis
+		tool_calls, ttfb_millis, latency_millis, credits_consumed, credit_source, passthrough, error_code, error_message, upstream_attempts, queue_wait_millis, cache_read_known
 		FROM request_logs`+where+` ORDER BY created_at DESC, rowid DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
@@ -593,13 +599,14 @@ func (s *Store) QueryRequests(filter RequestFilter) ([]RequestRecord, error) {
 	var out []RequestRecord
 	for rows.Next() {
 		var record RequestRecord
-		var passthrough int
+		var passthrough, cacheReadKnown int
 		if err := rows.Scan(&record.ID, &record.CreatedAt, &record.Route, &record.Model, &record.Mode, &record.Status, &record.AccountUID, &record.AccountRegion, &record.RequestedOutputTokens,
 			&record.InputTokens, &record.OutputTokens, &record.TotalTokens, &record.CacheReadTokens, &record.CacheWriteTokens,
-			&record.ToolCalls, &record.TTFBMillis, &record.LatencyMillis, &record.CreditsConsumed, &record.CreditSource, &passthrough, &record.ErrorCode, &record.ErrorMessage, &record.UpstreamAttempts, &record.QueueWaitMillis); err != nil {
+			&record.ToolCalls, &record.TTFBMillis, &record.LatencyMillis, &record.CreditsConsumed, &record.CreditSource, &passthrough, &record.ErrorCode, &record.ErrorMessage, &record.UpstreamAttempts, &record.QueueWaitMillis, &cacheReadKnown); err != nil {
 			return nil, err
 		}
 		record.Passthrough = passthrough != 0
+		record.CacheReadKnown = cacheReadKnown == 1
 		out = append(out, record)
 	}
 	return out, rows.Err()

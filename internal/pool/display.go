@@ -65,7 +65,7 @@ func (p *Pool) ReadDisplay(ctx context.Context, model string) (DisplaySnapshot, 
 		}
 		view.byUID = credentials
 		shared.restoreAt(view, state, row.SampledAt)
-		out := view.displayLocked(model, row.Revision, row.SampledAt)
+		out := view.displayLocked(model, row.Revision, row.SampledAt, true)
 		if err = readCtx.Err(); err != nil {
 			return DisplaySnapshot{}, err
 		}
@@ -82,7 +82,7 @@ func (p *Pool) ReadDisplay(ctx context.Context, model string) (DisplaySnapshot, 
 	if err := p.mu.lockLocalContext(readCtx); err != nil {
 		return DisplaySnapshot{}, err
 	}
-	out := p.displayLocked(model, int64(p.versionC), time.Now())
+	out := p.displayLocked(model, int64(p.versionC), time.Now(), false)
 	p.mu.local.Unlock()
 	if err := ctx.Err(); err != nil {
 		return DisplaySnapshot{}, err
@@ -93,7 +93,7 @@ func (p *Pool) ReadDisplay(ctx context.Context, model string) (DisplaySnapshot, 
 	return out, nil
 }
 
-func (p *Pool) displayLocked(model string, revision int64, sampledAt time.Time) DisplaySnapshot {
+func (p *Pool) displayLocked(model string, revision int64, sampledAt time.Time, shared bool) DisplaySnapshot {
 	out := DisplaySnapshot{Revision: revision, SampledAt: sampledAt, Capacity: p.capacityForModelLocked(normalizeModel(model), sampledAt)}
 	uids := make([]string, 0, len(p.byUID))
 	for uid := range p.byUID {
@@ -103,7 +103,7 @@ func (p *Pool) displayLocked(model string, revision int64, sampledAt time.Time) 
 	out.Accounts = make([]Status, 0, len(uids))
 	for _, uid := range uids {
 		e := p.byUID[uid]
-		out.Accounts = append(out.Accounts, p.statusOfAt(uid, e, sampledAt))
+		out.Accounts = append(out.Accounts, p.statusOfAt(uid, e, sampledAt, shared))
 		out.Total++
 		switch {
 		case e.disabled:
