@@ -49,12 +49,13 @@ type Event struct {
 
 // Manager 模块门面。
 type Manager struct {
-	initialized chan struct{}
-	cfg         Config
-	store       *Store
-	pool        *Pool
-	kernel      *Kernel
-	health      *Health
+	sharedStandby bool
+	initialized   chan struct{}
+	cfg           Config
+	store         *Store
+	pool          *Pool
+	kernel        *Kernel
+	health        *Health
 
 	// 事件环形缓冲
 	evMu   sync.Mutex
@@ -118,17 +119,18 @@ func newManager(cfg Config, kernel *Kernel, shared *coordination.Store, listenIP
 		}
 	}
 	m := &Manager{
-		listenIP:     listenIP,
-		localTargets: map[string]string{},
-		localPorts:   map[string]int{},
-		initialized:  make(chan struct{}),
-		cfg:          cfg,
-		store:        store,
-		kernel:       kernel,
-		subStop:      make(chan struct{}),
-		subDone:      make(chan struct{}),
-		scanStop:     make(chan struct{}),
-		scanDone:     make(chan struct{}),
+		sharedStandby: shared != nil && !owner,
+		listenIP:      listenIP,
+		localTargets:  map[string]string{},
+		localPorts:    map[string]int{},
+		initialized:   make(chan struct{}),
+		cfg:           cfg,
+		store:         store,
+		kernel:        kernel,
+		subStop:       make(chan struct{}),
+		subDone:       make(chan struct{}),
+		scanStop:      make(chan struct{}),
+		scanDone:      make(chan struct{}),
 	}
 	m.pool = NewPool(store, cfg.PortMin, cfg.PortMax)
 	if shared != nil {
@@ -197,11 +199,27 @@ func (m *Manager) ActivateBackground() error {
 	if err := m.SharedError(); err != nil {
 		return err
 	}
+	// A promoted standby already installed listeners before readiness. With
+	// a complete manual pool, avoid a second full rebuild and hundreds of
+	// contending shared-state writes at the instant of background handoff.
+	warm := false
+	if m.sharedStandby && m.kernel != nil {
+		m.store.View(func(st *State) {
+			warm = reusableManualPool(st, m.pool.nodes, time.Now(), m.health.cfg.Interval)
+		})
+		if err := m.SharedError(); err != nil {
+			return err
+		}
+	}
 	m.background = true
 	m.warmDone = make(chan struct{})
-	m.health.Start()
+	m.health.start(!warm)
 	go m.subscriptionLoop()
 	go m.autoTTFBScanLoop()
+	if warm {
+		close(m.warmDone)
+		return nil
+	}
 	// 启动恢复：订阅的节点池是内存态（state.json 不存节点定义），
 	// 启动时刷新全部订阅拉回节点，然后恢复槽位指向 + 预热。
 	// 顺序：refresh（节点入池）→ restoreSlots（内核接回）→ prewarm。
@@ -817,4 +835,35 @@ func sanitize(s string) string {
 		out = "x"
 	}
 	return out
+}
+
+// Called under the shared pool/store lock. Cold starts, missing nodes, stale
+// health, and subscription-backed pools keep the ordinary startup path.
+func reusableManualPool(st *State, nodes map[string]*Node, now time.Time, interval time.Duration) bool {
+	if st == nil || !st.Enabled || len(st.Subscriptions) != 0 || len(st.ManualNodes) == 0 || len(st.ManualNodes) != len(nodes) || len(st.Bindings) == 0 {
+		return false
+	}
+	for _, spec := range st.ManualNodes {
+		node := nodes[spec.ID]
+		if node == nil || node.Source != "manual" || !node.Probed {
+			return false
+		}
+	}
+	fresh := false
+	for _, slot := range st.Slots {
+		if slot.NodeID == "" {
+			continue
+		}
+		if nodes[slot.NodeID] == nil {
+			return false
+		}
+		h := st.Health[slot.NodeID]
+		if h == nil || h.CheckedAt.After(now) || now.Sub(h.CheckedAt) >= 2*interval {
+			return false
+		}
+		if !h.Unhealthy && now.Sub(h.CheckedAt) < interval {
+			fresh = true
+		}
+	}
+	return fresh
 }

@@ -102,11 +102,15 @@ func (h *Health) SetAfterRound(fn func()) { h.after = fn }
 
 // Start 启动周期测速。
 func (h *Health) Start() {
+	h.start(true)
+}
+
+func (h *Health) start(immediate bool) {
 	go func() {
 		defer close(h.done)
 		t := time.NewTicker(h.cfg.Interval)
 		defer t.Stop()
-		if !h.shouldSkip() {
+		if immediate && !h.shouldSkip() {
 			h.runAutomatic() // 启动立即测一轮（首轮隔离需要数据；让位时跳过）
 		}
 		for {
