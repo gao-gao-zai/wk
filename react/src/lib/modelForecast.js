@@ -18,7 +18,7 @@ const profiles = new Map([
 export const referenceModels = [...profiles.keys()];
 export const horizon = 90 * 24;
 const epsilon = 1e-9;
-export const presetHits = [0, 50, 90];
+export const presetHits = [0, 50, 80, 90, 95, 100];
 
 export function comparisonHits(observed, custom) {
   const hits = observed == null ? [] : [observed];
@@ -46,8 +46,28 @@ export function runwayLevel(hours) {
   return hours < 1 ? 'critical' : hours < 6 ? 'warning' : null;
 }
 
+// Keep the warning threshold and the duration actually shown in sync.
+export function forecastDuration(hours) {
+  if (hours == null) return '暂无估计';
+  if (hours > horizon) return '超过 90 天';
+  if (hours === 0) return '已用完';
+  if (hours < 1 / 60) return '不足 1 分钟';
+  if (hours < 1) return '约 ' + Math.round(hours * 60) + ' 分钟';
+  const days = hours >= 24;
+  const amount = (days ? hours / 24 : hours).toLocaleString('zh-CN', { maximumFractionDigits: 1 });
+  return '约 ' + amount + (days ? ' 天' : ' 小时');
+}
+
+export function formatCredits(value) {
+  if (!Number.isFinite(value)) return '—';
+  if (value > 0 && value < 0.0001) return '<0.0001';
+  return value.toLocaleString('zh-CN', { maximumFractionDigits: 4 });
+}
+
 export function forecastPrices(row) {
-  if (row.rates) return { rates: row.rates, source: '手动费率' };
+  if (Array.isArray(row.rates) && row.rates.length === 3 && row.rates.every(n => Number.isFinite(n) && n >= 0)) {
+    return { rates: row.rates, source: '手动费率', manualRates: true };
+  }
   const s = row.sample;
   const ref = profiles.get(row.model);
   // Unknown models use tentative price ratios only. Never scale the rates
@@ -75,6 +95,9 @@ export function forecastBasis(row, seconds, speed = null, outputPct = null, refe
   }
   return {
     ...pricing,
+    actualPrice: s.actual_tokens > 0 && Number.isFinite(s.actual_credits) && s.actual_credits >= 0
+      ? s.actual_credits * 1e6 / s.actual_tokens : null,
+    actualRequests: s.actual_requests || 0,
     hit: s.known_input > 0 ? s.cached / s.known_input : null,
     coverage: s.input > 0 ? s.known_input / s.input : null,
     output: outputPct == null ? (observed > 0 ? s.output / observed : 0.1) : outputPct / 100,
@@ -112,7 +135,8 @@ function timeline(accounts, cap, speed, now, free) {
   const beyond = free || active.some(a => a.budget > a.left + cap * (horizon / 24));
   function enqueue(a) {
     if (a.end <= elapsed + epsilon) {
-      a.end += 24 * (Math.floor((elapsed + epsilon - a.end) / 24) + 1);
+      // An expired account stays idle until its next use starts a new window.
+      a.end = Infinity;
       a.left = cap;
     }
     const wake = Math.max(a.ready, a.left > 0 ? 0 : a.end);
@@ -181,48 +205,102 @@ export function nextForecastRefresh({ now, models }) {
   return next;
 }
 
-function quotaToday(account, cap, left, now, midnight) {
+// Capacity ignores throughput. The deadline is strictly excluded.
+function quotaWindow(account, cap, left, now, deadline) {
   const ready = Math.max(now, account.available_at || now);
-  if (ready >= midnight) return 0;
+  if (ready >= deadline) return 0;
   if (!cap) return Infinity;
-  // At most one reset fits before midnight. The current window can only
-  // contribute if the account is usable before that reset.
   const reset = account.ends_at;
-  if (!(reset > now && reset < midnight)) return left;
+  if (!(reset > now && reset < deadline)) return left;
   return (ready < reset ? left : 0) + cap;
 }
 
-export function forecastAt(row, basis, hit, now) {
+function quotaBounds(account, cap, left, now, deadline = null) {
+  const ready = Math.max(now, account.available_at || now);
+  if (deadline == null ? ready > now : ready >= deadline) return [0, 0];
+  if (!cap) return [Infinity, Infinity];
+  const source = account.cycle_source;
+  // Missing provenance keeps old snapshots compatible, with reduced confidence.
+  if (!source || source === 'anchored' || source === 'unused' || source === 'upstream') {
+    const quota = deadline == null ? left : quotaWindow(account, cap, left, now, deadline);
+    return [quota, quota];
+  }
+  const complete = Number.isFinite(account.history_24h) && account.history_24h >= 0 &&
+    Number.isFinite(account.history_today) && account.history_today >= 0 &&
+    account.history_today <= account.history_24h;
+  if (!complete) return [0, deadline == null ? cap : 2 * cap];
+  if (deadline == null) return [Math.max(0, cap - account.history_24h), cap];
+  // Historical totals bound capacity; they are not a sliding release schedule.
+  const history = deadline === now + 86400 ? 0 : account.history_today;
+  const remaining = Math.max(0, cap - history);
+  return [remaining, cap + remaining];
+}
+
+export function forecastAt(row, basis, hit, now, actual = false) {
   const { rates, output, speed } = basis;
-  const price = rates && hit != null
+  // The actual scenario deliberately needs neither a cache hit nor tariff ratios.
+  // Explicit custom structure and manual tariffs use the simulation path.
+  const actualCost = actual;
+  const scenarioPrice = rates && hit != null && hit >= 0 && hit <= 1 && output >= 0 && output <= 1
     ? (1 - output) * ((1 - hit) * rates[0] + hit * rates[1]) + output * rates[2]
     : null;
-  const cap = row.daily_tokens;
-  const midnight = nextBeijingMidnight(now);
-  let todayTokens = 0, hasTodayQuota = false;
+  const candidate = actualCost ? basis.actualPrice : scenarioPrice;
+  const price = Number.isFinite(candidate) && candidate >= 0 ? candidate : null;
+  const cap = row.daily_tokens > 0 ? row.daily_tokens : 0;
+  const midnight = nextBeijingMidnight(now), next24 = now + 86400;
+  let todayTokens = 0, next24Tokens = 0, hasNowQuota = false, hasTodayQuota = false, hasNext24Quota = false;
   let tokens = 0, credits = 0, creditTokens = 0, dailyLeft = 0, capped = 0, nextCycle = 0;
-  let readyCredits = 0;
+  let nowLow = 0, nowHigh = 0, todayLow = 0, todayHigh = 0, next24Low = 0, next24High = 0;
+  let readyCredits = 0, creditBound = 0, quotaBound = 0;
   let availableCount = 0, availableCredits = 0, dailyExhausted = 0;
+  let confidence = (!actualCost && (basis.tentative || basis.hypothetical)) || !cap ? 'medium' : 'high';
   const accounts = [];
-  for (const a of [...row.accounts, ...(row.recovering || [])]) {
-    if (!(a.credits > 0)) continue;
+  for (const original of [...row.accounts, ...(row.recovering || [])]) {
+    if (!(original.credits > 0)) continue;
+    const a = original.cycle_source === 'upstream' && original.ends_at > now
+      ? { ...original, available_at: Math.max(original.available_at || 0, original.ends_at) } : original;
+    const untrusted = a.cycle_source && !['anchored', 'unused', 'upstream'].includes(a.cycle_source);
     const expired = a.ends_at > 0 && a.ends_at <= now;
-    const left = cap ? Math.max(0, cap - (expired ? 0 : a.used || 0)) : Infinity;
+    let left = cap ? Math.max(0, cap - (expired ? 0 : a.used || 0)) : Infinity;
+    if (untrusted && !(a.available_at > now)) {
+      const [low, high] = quotaBounds(a, cap, left, now);
+      left = Math.max(low, Math.min(left, high));
+    }
     const budget = price > 0 ? Math.floor(a.credits * 1e6 / price) : price === 0 ? Infinity : null;
-    accounts.push({ ...a, budget, left });
+    // Only the auxiliary quota timeline may ignore unknown spending.
+    accounts.push({ ...a, budget: budget ?? Infinity, left });
     credits += a.credits;
-    const today = quotaToday(a, cap, left, now, midnight);
+    const today = quotaWindow(a, cap, left, now, midnight);
+    const future = quotaWindow(a, cap, left, now, next24);
     if (today > 0) hasTodayQuota = true;
+    if (future > 0) hasNext24Quota = true;
+    const bounds = [null, midnight, next24].map(deadline => {
+      const [low, high] = quotaBounds(a, cap, left, now, deadline);
+      return budget == null ? [0, high] : [Math.min(budget, low), Math.min(budget, high)];
+    });
+    nowLow += bounds[0][0]; nowHigh += bounds[0][1];
+    todayLow += bounds[1][0]; todayHigh += bounds[1][1];
+    next24Low += bounds[2][0]; next24High += bounds[2][1];
+    const point = (quota, index) => {
+      const local = Math.min(quota, budget);
+      // Keep a provisional local cycle inside the independently derived bounds.
+      return untrusted ? Math.max(bounds[index][0], Math.min(local, bounds[index][1])) : local;
+    };
     if (budget != null) {
       creditTokens += budget;
-      // A reset replenishes the daily quota, never the credit balance.
-      todayTokens += Math.min(today, budget);
+      // A new quota never creates a new balance.
+      todayTokens += point(today, 1);
+      next24Tokens += point(future, 2);
     }
+    if (quotaBounds(a, cap, left, now)[1] > 0) hasNowQuota = true;
+    if (untrusted && quotaBounds(a, cap, left, now, midnight)[1] > 0) hasTodayQuota = true;
+    if (untrusted && quotaBounds(a, cap, left, now, next24)[1] > 0) hasNext24Quota = true;
+    if (untrusted && bounds.some(([low, high]) => low !== high)) confidence = 'low';
+    else if (!a.cycle_source && confidence === 'high') confidence = 'medium';
+    if (a.in_flight) confidence = 'low';
     if (a.available_at > now) continue;
     readyCredits += a.credits;
     dailyLeft += left;
-    // Keep depleted accounts in the timeline for later resets, but never
-    // include their balance in the number immediately usable by this model.
     if (left === 0) dailyExhausted++;
     if (left > 0 && budget > 0) {
       availableCount++;
@@ -230,32 +308,75 @@ export function forecastAt(row, basis, hit, now) {
     }
     if (cap && a.ends_at > now && (!nextCycle || a.ends_at < nextCycle)) nextCycle = a.ends_at;
     if (budget != null) {
-      tokens += Math.min(left, budget);
-      if (left < budget) capped++;
+      tokens += point(left, 0);
+      if (left < budget) { capped++; quotaBound++; }
+      else if (budget !== Infinity) creditBound++;
     }
   }
   const uncertain = row.unknown > 0 || row.unverified > 0;
-  const noCapacity = !readyCredits || dailyLeft === 0;
+  const noCapacity = !readyCredits || !hasNowQuota;
   function estimate(amount, hasQuota) {
     if (!hasQuota) return uncertain ? null : 0;
     if (price == null || (amount === 0 && uncertain)) return null;
     return amount;
   }
   tokens = estimate(tokens, !noCapacity);
-  const times = price == null || !accounts.length
+  todayTokens = estimate(todayTokens, hasTodayQuota);
+  next24Tokens = estimate(next24Tokens, hasNext24Quota);
+  const cost = amount => amount == null ? null : amount === 0 || price === 0 ? 0 : amount * price / 1e6;
+  // A retry hint never promises eligibility or a fresh quota.
+  const pendingRetry = row.retry_only > 0;
+  if (pendingRetry && (!row.retry_at || row.retry_at < midnight)) {
+    if (todayTokens === 0) todayTokens = null;
+    todayHigh = null;
+  }
+  if (pendingRetry && (!row.retry_at || row.retry_at < next24)) {
+    if (next24Tokens === 0) next24Tokens = null;
+    next24High = null;
+  }
+  if (uncertain) nowHigh = todayHigh = next24High = null;
+  if (uncertain || pendingRetry || row.stale > 0 || price == null) confidence = 'low';
+  else if (actualCost && !(basis.actualRequests >= 10) && confidence === 'high') confidence = 'medium';
+  const quotaOnly = price == null && cap > 0 && !noCapacity;
+  const times = !accounts.length || (price == null && !quotaOnly)
     ? { hours: null, creditHours: null }
-    : timeline(accounts, cap, speed, now, price === 0);
+    : timeline(accounts, cap, speed, now, quotaOnly || price === 0);
   return {
     price, tokens, credits, capped, nextCycle, uncertain,
+    actualCost, confidence, creditBound, quotaBound,
+    nowLow, nowHigh, todayLow, todayHigh, next24Low, next24High,
+    next24Tokens, next24Cost: cost(next24Tokens),
     availableCount: price == null && !noCapacity ? null : availableCount,
     availableCredits: price == null && !noCapacity ? null : availableCredits,
     dailyExhausted,
-    dailyLeft: cap && (readyCredits || !uncertain) ? dailyLeft : null,
-    todayTokens: estimate(todayTokens, hasTodayQuota),
-    creditTokens: estimate(creditTokens, accounts.length > 0),
+    dailyLeft: cap && (readyCredits || (!uncertain && !pendingRetry)) ? dailyLeft : null,
+    todayTokens, currentCost: cost(tokens), todayCost: cost(todayTokens),
+    creditTokens: pendingRetry && !creditTokens ? null : estimate(creditTokens, accounts.length > 0),
     hours: tokens === 0 ? 0 : tokens == null ? null : times.hours,
-    creditHours: times.creditHours === 0 && uncertain ? null : times.creditHours,
+    quotaHours: quotaOnly && Number.isFinite(times.hours) ? times.hours : null,
+    creditHours: quotaOnly || (times.creditHours === 0 && (uncertain || pendingRetry)) ? null : times.creditHours,
   };
+}
+// A temporary cooldown, a depleted daily allowance and a credit shortage
+// can all produce zero tokens. Preserve the distinction in every view.
+export function unavailableReason(row, result) {
+  if (result.tokens !== 0) return null;
+  const limited = row.retry_only || row.limited || row.recovering?.length;
+  if (!row.accounts.length) {
+    if (limited) return '账号限流中';
+    return row.exhausted ? '可支配积分不足' : '暂无可用账号';
+  }
+  const reason = row.daily_tokens && result.dailyLeft === 0 ? '本周期日额已用完' : '可支配积分不足';
+  return limited ? '部分账号限流，其余账号' + reason : reason;
+}
+
+function earlierThanPool(limit, hours) {
+  if (!limit) return false;
+  // Current blocks are observable without a complete pool burn rate.
+  if (limit.hours === 0) return true;
+  // Whole-token budgets and floating point rates can differ by milliseconds.
+  return hours != null && hours - limit.hours + epsilon >= 1 / 60 &&
+    forecastDuration(limit.hours) !== forecastDuration(hours);
 }
 
 // Real charges (including those without usage) count exactly once. Only
@@ -264,8 +385,26 @@ export function forecastAt(row, basis, hit, now) {
 export function poolRunway(data) {
   const seconds = data.now - data.since;
   let spent = 0, estimated = 0, missing = 0;
+  let firstLimit = null, unranked = 0;
   for (const row of data.models) {
     const s = row.sample;
+    // Compare each model independently at its observed rate. These rows can
+    // share accounts, so never sum their balances or simulate a new routing policy.
+    if (s.total > 0) {
+      const basis = forecastBasis(row, seconds);
+      // Older snapshots predate the explicit complete-charge sample.
+      const result = forecastAt(row, basis, basis.hit, data.now, Object.hasOwn(s, 'actual_tokens'));
+      const hours = result.hours ?? result.quotaHours;
+      if (hours == null) unranked++;
+      if (Number.isFinite(hours) && hours <= horizon && (!firstLimit || hours < firstLimit.hours)) {
+        firstLimit = { model: row.model, hours };
+        if (result.quotaHours != null) firstLimit.quotaOnly = true;
+        if (hours === 0) {
+          firstLimit.reason = unavailableReason(row, result);
+          if (row.retry_at > data.now) firstLimit.retryAt = row.retry_at;
+        }
+      }
+    }
     spent += s.credits;
     missing += s.missing_requests || 0;
     if (!s.unpriced_requests) continue;
@@ -277,5 +416,6 @@ export function poolRunway(data) {
   }
   const perHour = seconds >= 60 && spent > 0 ? spent * 3600 / seconds : null;
   const usable = data.known > 0 && (data.credits > 0 || !data.unknown);
-  return { estimated, missing, perHour, hours: perHour && !missing && usable ? data.credits / perHour : null };
+  const hours = perHour && !missing && usable ? data.credits / perHour : null;
+  return { estimated, missing, perHour, hours, unranked, firstLimit: earlierThanPool(firstLimit, hours) ? firstLimit : null };
 }

@@ -48,6 +48,7 @@ type CreditPolicy struct {
 // RequestLog is the persisted request metadata exposed by GET /requests.
 // Prompts and response bodies are intentionally excluded.
 type RequestLog struct {
+	DispatchedAt          int64   `json:"-"` // Final WorkBuddy attempt, used only to assign the usage cycle.
 	Provider              string  `json:"provider,omitempty"`
 	AccountID             string  `json:"account_id,omitempty"`
 	NativeModel           string  `json:"native_model,omitempty"`
@@ -386,6 +387,9 @@ func (s *chatStat) done() {
 			Passthrough:           s.passthrough,
 			ErrorCode:             s.errorCode,
 			ErrorMessage:          s.errorMessage,
+		}
+		if timing := s.workBuddyTiming; timing != nil && !timing.admitted.IsZero() {
+			record.DispatchedAt = timing.admitted.Unix()
 		}
 		record = record.WithProviderMetadata()
 		var err error

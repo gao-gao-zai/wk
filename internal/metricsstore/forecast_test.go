@@ -44,7 +44,7 @@ func testForecastStore(t *testing.T, store forecastTestStore, db *sql.DB, pg boo
 		}
 		return data
 	}
-	if data := query(24); data.Since != now-86400 || len(data.Cycles) != 0 || len(data.Samples) != 0 || len(data.Settings) != 0 {
+	if data := query(24); data.Since != now-86400 || data.Earliest != 0 || len(data.Cycles) != 0 || len(data.Samples) != 0 || len(data.Settings) != 0 || len(data.History) != 0 || len(data.Limits) != 0 {
 		t.Fatalf("empty forecast: %+v", data)
 	}
 
@@ -129,6 +129,7 @@ func testForecastStore(t *testing.T, store forecastTestStore, db *sql.DB, pg boo
 		PaidRequests: 3, PaidInput: 55, PaidCached: 10, PaidOutput: 17, PaidCredits: 9.5,
 		UnpricedRequests: 3, UnpricedInput: 89, UnpricedCached: 50, UnpricedOutput: 31,
 		MissingRequests: 4, Credits: 61.75,
+		ActualTokens: 72, ActualCredits: 9.5, ActualRequests: 3,
 	}, {
 		Model: "other", Requests: 1, Total: 15, Input: 10, Cached: 1, Output: 5,
 		KnownInput: 10, KnownRequests: 1,
@@ -151,6 +152,7 @@ func testForecastStore(t *testing.T, store forecastTestStore, db *sql.DB, pg boo
 		PaidRequests: 3, PaidInput: 55, PaidCached: 10, PaidOutput: 17, PaidCredits: 9.5,
 		UnpricedRequests: 3, UnpricedInput: 89, UnpricedCached: 50, UnpricedOutput: 31,
 		MissingRequests: 4, Credits: 62,
+		ActualTokens: 72, ActualCredits: 9.5, ActualRequests: 3,
 	}, wantShort[2]}
 	for _, hours := range []int{6, 24} {
 		data := query(hours)
@@ -181,6 +183,7 @@ func TestForecastSampleAddPreservesModel(t *testing.T) {
 		PaidRequests: 2, PaidInput: 30, PaidCached: 10, PaidOutput: 10, PaidCredits: 1.5,
 		UnpricedRequests: 1, UnpricedInput: 10, UnpricedCached: 5, UnpricedOutput: 5,
 		MissingRequests: 2, Credits: 3.25,
+		ActualTokens: 80, ActualCredits: 2.5, ActualRequests: 3,
 	}
 	alias := sample
 	alias.Model = "glm-alias"
@@ -191,6 +194,7 @@ func TestForecastSampleAddPreservesModel(t *testing.T) {
 		PaidRequests: 4, PaidInput: 60, PaidCached: 20, PaidOutput: 20, PaidCredits: 3,
 		UnpricedRequests: 2, UnpricedInput: 20, UnpricedCached: 10, UnpricedOutput: 10,
 		MissingRequests: 4, Credits: 6.5,
+		ActualTokens: 160, ActualCredits: 5, ActualRequests: 6,
 	}
 	if sample != want {
 		t.Fatalf("merged forecast sample = %+v, want %+v", sample, want)

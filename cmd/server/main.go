@@ -89,6 +89,7 @@ func (m metricsAdapter) RecordCompletion(record server.RequestLog, ttfbObserved 
 
 func requestRecord(record server.RequestLog) metricsstore.RequestRecord {
 	return metricsstore.RequestRecord{
+		DispatchedAt:          record.DispatchedAt,
 		UpstreamAttempts:      record.UpstreamAttempts,
 		QueueWaitMillis:       record.QueueWaitMillis,
 		ID:                    record.ID,

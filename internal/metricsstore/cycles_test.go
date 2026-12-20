@@ -371,3 +371,15 @@ func TestCyclePersistenceAndRollback(t *testing.T) {
 		}
 	}
 }
+
+func TestCycleDispatchAttribution(t *testing.T) {
+	now := time.Now().Unix()
+	for _, tc := range []struct{ dispatch, want int64 }{
+		{now - 10, now - 10}, {0, now}, {now + 1, now}, {now - 21, now},
+	} {
+		r := RequestRecord{Status: 200, AccountUID: "a", Model: "glm", CreatedAt: now - 20, DispatchedAt: tc.dispatch}
+		if got := cycleArgs(r, now)[2]; got != tc.want {
+			t.Fatalf("dispatch %d: cycle assigned to %v, want %d", tc.dispatch, got, tc.want)
+		}
+	}
+}

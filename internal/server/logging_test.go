@@ -86,6 +86,9 @@ func TestRequestLogMapsToWorkBuddyResponseID(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}
+	if len(store.records) == 1 && store.records[0].DispatchedAt < store.records[0].CreatedAt {
+		t.Fatal("missing final WorkBuddy dispatch time")
+	}
 	if len(store.records) != 1 || store.records[0].ID != "chatcmpl-1" {
 		t.Fatalf("request log IDs=%#v", store.records)
 	}

@@ -26,6 +26,9 @@ type ForecastData struct {
 	Cycles   []ModelCycle
 	Samples  []ForecastSample
 	Since    int64
+	Earliest int64
+	History  []ForecastHistory
+	Limits   []ModelCycle
 }
 
 type ForecastSample struct {
@@ -48,6 +51,9 @@ type ForecastSample struct {
 	UnpricedOutput   int64   `json:"unpriced_output"`
 	MissingRequests  int64   `json:"missing_requests"`
 	Credits          float64 `json:"credits"`
+	ActualTokens     int64   `json:"actual_tokens"`
+	ActualCredits    float64 `json:"actual_credits"`
+	ActualRequests   int64   `json:"actual_requests"`
 }
 
 // Add combines usage from another model name while keeping the receiver's model.
@@ -70,6 +76,9 @@ func (s *ForecastSample) Add(other ForecastSample) {
 	s.UnpricedOutput += other.UnpricedOutput
 	s.MissingRequests += other.MissingRequests
 	s.Credits += other.Credits
+	s.ActualTokens += other.ActualTokens
+	s.ActualCredits += other.ActualCredits
+	s.ActualRequests += other.ActualRequests
 }
 
 func (s *Store) QueryForecast(ctx context.Context, now int64, hours int) (ForecastData, error) {
@@ -128,6 +137,7 @@ func queryForecast(ctx context.Context, db *sql.DB, pg bool, now int64, hours in
 		return ForecastData{}, fmt.Errorf("query forecast coverage: %w", err)
 	}
 	if earliest.Valid {
+		data.Earliest = earliest.Int64
 		data.Since = min(now, max(data.Since, earliest.Int64))
 	}
 	if data.Settings, err = readForecastSettings(ctx, tx); err != nil {
@@ -138,6 +148,12 @@ func queryForecast(ctx context.Context, db *sql.DB, pg bool, now int64, hours in
 	}
 	if data.Samples, err = readForecastSamples(ctx, tx, pg, data.Since, now); err != nil {
 		return ForecastData{}, fmt.Errorf("query forecast samples: %w", err)
+	}
+	if data.History, err = readForecastHistory(ctx, tx, pg, now); err != nil {
+		return ForecastData{}, fmt.Errorf("query forecast history: %w", err)
+	}
+	if data.Limits, err = readForecastLimits(ctx, tx, pg, now, data.Earliest); err != nil {
+		return ForecastData{}, fmt.Errorf("query forecast limits: %w", err)
 	}
 	if err = tx.Commit(); err != nil {
 		return ForecastData{}, err
@@ -203,6 +219,7 @@ func readForecastSamples(ctx context.Context, tx *sql.Tx, pg bool, since, now in
 			AND LOWER(model) NOT LIKE 'codearts/%' AND LOWER(model) NOT LIKE 'raccoon/%'
 	), classified AS (
 		SELECT *,
+			successful AND (` + forecastCompleteTokensSQL + `) AS complete,
 			CASE WHEN input_tokens > 0 THEN input_tokens ELSE 0 END AS usage_input,
 			CASE WHEN output_tokens > 0 THEN output_tokens ELSE 0 END AS usage_output,
 			CASE WHEN successful AND cache_known AND output_tokens >= 0 AND total_tokens >= 0
@@ -232,7 +249,10 @@ func readForecastSamples(ctx context.Context, tx *sql.Tx, pg bool, since, now in
 		SUM(CASE WHEN priceable AND NOT paid THEN cache_read_tokens ELSE 0 END),
 		SUM(CASE WHEN priceable AND NOT paid THEN output_tokens ELSE 0 END),
 		COUNT(*) FILTER (WHERE successful AND NOT priceable AND NOT paid),
-		SUM(CASE WHEN paid THEN credits_consumed ELSE 0 END)
+		SUM(CASE WHEN paid THEN credits_consumed ELSE 0 END),
+		SUM(CASE WHEN complete AND paid THEN input_tokens + output_tokens ELSE 0 END),
+		SUM(CASE WHEN complete AND paid THEN credits_consumed ELSE 0 END),
+		COUNT(*) FILTER (WHERE complete AND paid)
 	FROM classified GROUP BY model ORDER BY model`
 	rows, err := tx.QueryContext(ctx, bindCycle(pg, q), since, now)
 	if err != nil {
@@ -245,7 +265,7 @@ func readForecastSamples(ctx context.Context, tx *sql.Tx, pg bool, since, now in
 		if err = rows.Scan(&s.Model, &s.Requests, &s.Total, &s.Input, &s.Cached, &s.Output,
 			&s.KnownInput, &s.KnownRequests, &s.PaidInput, &s.PaidCached, &s.PaidOutput, &s.PaidRequests,
 			&s.PaidCredits, &s.UnpricedRequests, &s.UnpricedInput, &s.UnpricedCached, &s.UnpricedOutput,
-			&s.MissingRequests, &s.Credits); err != nil {
+			&s.MissingRequests, &s.Credits, &s.ActualTokens, &s.ActualCredits, &s.ActualRequests); err != nil {
 			return nil, err
 		}
 		if ValidForecastModel(s.Model) {

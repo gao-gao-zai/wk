@@ -116,6 +116,11 @@ func cycleArgs(r RequestRecord, at int64) []any {
 	if r.Status < 200 || r.Status >= 300 || !cycleEligible(r.AccountUID, r.Model) {
 		return nil
 	}
+	// A long response can finish after the reset. Attribute it to the final
+	// authorized upstream attempt, retaining completion time for legacy callers.
+	if r.DispatchedAt > 0 && r.DispatchedAt >= r.CreatedAt && (at <= 0 || r.DispatchedAt <= at) {
+		at = r.DispatchedAt
+	}
 	if at <= 0 {
 		at = time.Now().Unix()
 	}

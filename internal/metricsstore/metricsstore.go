@@ -39,6 +39,7 @@ type Snapshot struct {
 
 // RequestRecord stores request-level metadata without prompts or response text.
 type RequestRecord struct {
+	DispatchedAt          int64   `json:"-"` // Final WorkBuddy attempt, used only to assign the usage cycle.
 	UpstreamAttempts      int     `json:"upstream_attempts,omitempty"`
 	QueueWaitMillis       int64   `json:"queue_wait_millis,omitempty"`
 	ID                    string  `json:"id"`

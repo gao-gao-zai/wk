@@ -19,25 +19,30 @@ import (
 // Keep account boundaries for min(credit capacity, daily headroom). The
 // calculator needs neither account identifiers nor credential metadata.
 type forecastAccount struct {
-	Credits     float64 `json:"credits"`
-	Used        int64   `json:"used"`
-	EndsAt      int64   `json:"ends_at"`
-	AvailableAt int64   `json:"available_at,omitempty"`
+	CycleSource  string  `json:"cycle_source"`
+	History24    *int64  `json:"history_24h"`
+	HistoryToday *int64  `json:"history_today"`
+	InFlight     int     `json:"in_flight,omitempty"`
+	Credits      float64 `json:"credits"`
+	Used         int64   `json:"used"`
+	EndsAt       int64   `json:"ends_at"`
+	AvailableAt  int64   `json:"available_at,omitempty"`
 }
 
 type forecastModel struct {
 	metricsstore.ForecastSetting
-	Sample     metricsstore.ForecastSample `json:"sample"`
-	Accounts   []forecastAccount           `json:"accounts"`
-	Recovering []forecastAccount           `json:"recovering"`
-	Unknown    int                         `json:"unknown"`
-	Unverified int                         `json:"unverified"`
-	Exhausted  int                         `json:"exhausted"`
-	Stale      int                         `json:"stale"`
-	Limited    int                         `json:"limited"`
-	RetryOnly  int                         `json:"retry_only"`
-	RetryAt    int64                       `json:"retry_at"`
-	ResetAt    int64                       `json:"reset_at"`
+	LimitHistory forecastLimitHistory        `json:"limit_history"`
+	Sample       metricsstore.ForecastSample `json:"sample"`
+	Accounts     []forecastAccount           `json:"accounts"`
+	Recovering   []forecastAccount           `json:"recovering"`
+	Unknown      int                         `json:"unknown"`
+	Unverified   int                         `json:"unverified"`
+	Exhausted    int                         `json:"exhausted"`
+	Stale        int                         `json:"stale"`
+	Limited      int                         `json:"limited"`
+	RetryOnly    int                         `json:"retry_only"`
+	RetryAt      int64                       `json:"retry_at"`
+	ResetAt      int64                       `json:"reset_at"`
 }
 
 type forecastView struct {
@@ -92,7 +97,7 @@ func (h *Handler) saveModelForecast(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) modelForecast(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	hours := 6
+	hours := 24
 	if q := r.URL.Query(); q.Has("hours") {
 		hours, _ = strconv.Atoi(q.Get("hours"))
 		if hours != 1 && hours != 6 && hours != 24 {
@@ -192,17 +197,21 @@ func buildForecast(now int64, statuses []pool.Status, catalog map[string]json.Ra
 		p.Model = id
 		p.Add(s)
 	}
-	type key struct{ uid, model string }
-	cycles := make(map[key]metricsstore.ModelCycle)
+	history := forecastHistories(data.History)
+	for id, summary := range forecastLimits(data.Limits) {
+		ensure(id).LimitHistory = summary
+	}
+	cycles := make(map[forecastKey]metricsstore.ModelCycle)
 	for _, c := range data.Cycles {
 		id := forecastID(c.Model)
 		if id == "" || c.StartedAt > now || c.EndsAt <= now {
 			continue
 		}
 		ensure(id)
-		k := key{c.AccountUID, id}
+		k := forecastKey{c.AccountUID, id}
 		sum := cycles[k]
-		sum.TotalTokens += c.TotalTokens
+		sum.StartedAt = max(sum.StartedAt, c.StartedAt)
+		sum.TotalTokens += max(0, c.TotalTokens)
 		sum.ResetAt = max(sum.ResetAt, c.ResetAt)
 		if sum.EndsAt == 0 || c.EndsAt < sum.EndsAt {
 			sum.EndsAt = c.EndsAt
@@ -237,7 +246,8 @@ func buildForecast(now int64, statuses []pool.Status, catalog map[string]json.Ra
 			if disabled[id] || account.models != nil && !account.models[id] {
 				continue
 			}
-			c := cycles[key{st.UID, id}]
+			key := forecastKey{st.UID, id}
+			c := cycles[key]
 			cooldown := account.cooldowns[id]
 			if account.models == nil && c.EndsAt == 0 && cooldown.resetAt == 0 && cooldown.retryAt == 0 {
 				if !known || points > 0 {
@@ -254,10 +264,14 @@ func buildForecast(now int64, statuses []pool.Status, catalog map[string]json.Ra
 				continue
 			}
 			// Account recovery only gates access. It never renews a model's quota.
-			result := forecastAccount{Credits: points, Used: c.TotalTokens, EndsAt: c.EndsAt, AvailableAt: account.readyAt}
+			result := forecastUsage(now, data.Earliest, c, history[key])
+			result.Credits = points
+			result.AvailableAt = account.readyAt
+			result.InFlight = st.InFlight
 			if reset := max(c.ResetAt, cooldown.resetAt); reset > now {
 				// A persisted pool reset can outlive a failed cycle write. It
 				// supersedes a provisional end; a later local retry does not.
+				result.CycleSource = "upstream"
 				result.EndsAt = reset
 				result.AvailableAt = max(account.readyAt, reset, cooldown.retryAt)
 			} else if cooldown.retryAt > now {

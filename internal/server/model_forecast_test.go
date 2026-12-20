@@ -60,7 +60,7 @@ func TestModelForecastAdmin(t *testing.T) {
 		t.Fatal("invalid settings persisted")
 	}
 	call("PUT", "", `{"model":"kimi-k3-1","daily_tokens":999,"rates":[10,0,20]}`, 200)
-	body := call("GET", "?hours=24", "", 200)
+	body := call("GET", "", "", 200)
 	if strings.Contains(body, "account-private") {
 		t.Fatal("exposed UID")
 	}
@@ -111,10 +111,10 @@ func TestModelForecastBoundaries(t *testing.T) {
 	if hot.Model != "hot" || hot.Limited != 3 || hot.ResetAt != now+5 || hot.Unknown != 1 || hot.Stale != 1 || hot.RetryOnly != 1 || hot.RetryAt != now+1 {
 		t.Fatalf("hot counts: %+v", hot)
 	}
-	if len(hot.Accounts) != 1 || hot.Accounts[0] != (forecastAccount{Used: 25, Credits: 85, EndsAt: now + 50}) {
+	if len(hot.Accounts) != 1 || hot.Accounts[0] != (forecastAccount{CycleSource: "observed", Used: 25, Credits: 85, EndsAt: now + 50}) {
 		t.Fatalf("hot available: %+v", hot.Accounts)
 	}
-	if len(hot.Recovering) != 2 || hot.Recovering[0] != (forecastAccount{Credits: 80, EndsAt: now + 20, AvailableAt: now + 40}) || hot.Recovering[1] != (forecastAccount{Credits: 20, EndsAt: now + 5, AvailableAt: now + 5}) {
+	if len(hot.Recovering) != 2 || hot.Recovering[0] != (forecastAccount{CycleSource: "upstream", Credits: 80, EndsAt: now + 20, AvailableAt: now + 40}) || hot.Recovering[1] != (forecastAccount{CycleSource: "upstream", Credits: 20, EndsAt: now + 5, AvailableAt: now + 5}) {
 		t.Fatalf("hot recovering: %+v", hot.Recovering)
 	}
 	if cold.Model != "cold" || cold.DailyTokens != 0 || len(cold.Accounts) != 1 || cold.Accounts[0].Credits != 85 {
@@ -160,7 +160,10 @@ func TestModelForecastAccountRecovery(t *testing.T) {
 			}
 			v := buildForecast(now, []pool.Status{st}, catalog, metricsstore.ForecastData{Cycles: []metricsstore.ModelCycle{c}})
 			m := v.Models[0]
-			want := forecastAccount{Credits: 90, Used: 75, EndsAt: now + tc.wantEnd, AvailableAt: now + tc.wantReady}
+			want := forecastAccount{CycleSource: "observed", Credits: 90, Used: 75, EndsAt: now + tc.wantEnd, AvailableAt: now + tc.wantReady}
+			if tc.modelReset > 0 {
+				want.CycleSource = "upstream"
+			}
 			if v.Known != 0 || v.Credits != 0 || len(m.Accounts) != 0 || m.Limited != 1 || m.ResetAt != want.AvailableAt ||
 				len(m.Recovering) != 1 || m.Recovering[0] != want {
 				t.Fatalf("unexpected recovery: %+v, pool credits %v", m, v.Credits)
@@ -257,7 +260,11 @@ func TestModelForecastAccountEligibility(t *testing.T) {
 			if m.Model != model || m.Unknown != tc.unknown || m.Unverified != tc.unverified || m.Exhausted != tc.exhausted || len(m.Accounts) != tc.available || len(m.Recovering) != 0 {
 				t.Fatalf("model counts: %+v", m)
 			}
-			if tc.available > 0 && m.Accounts[0] != (forecastAccount{Credits: tc.credits, Used: cycle.TotalTokens, EndsAt: cycle.EndsAt}) {
+			source := "unknown"
+			if cycle.EndsAt > now {
+				source = "observed"
+			}
+			if tc.available > 0 && m.Accounts[0] != (forecastAccount{CycleSource: source, Credits: tc.credits, Used: cycle.TotalTokens, EndsAt: cycle.EndsAt}) {
 				t.Fatalf("available account: %+v", m.Accounts)
 			}
 		})
@@ -275,7 +282,79 @@ func TestModelForecastMergeAliasCooldowns(t *testing.T) {
 		{AccountUID: "a", Model: "kimi-k3", EndsAt: now + 900, TotalTokens: 30},
 	}}
 	m := buildForecast(now, []pool.Status{st}, nil, data).Models[0]
-	if m.Model != "kimi-k3" || m.ResetAt != now+90 || m.RetryAt != 0 || m.Limited != 1 || len(m.Recovering) != 1 || m.Recovering[0] != (forecastAccount{Credits: 50, Used: 50, EndsAt: now + 80, AvailableAt: now + 90}) {
+	if m.Model != "kimi-k3" || m.ResetAt != now+90 || m.RetryAt != 0 || m.Limited != 1 || len(m.Recovering) != 1 || m.Recovering[0] != (forecastAccount{CycleSource: "upstream", Credits: 50, Used: 50, EndsAt: now + 80, AvailableAt: now + 90}) {
 		t.Fatalf("merged cooldown: %+v", m)
+	}
+}
+
+func TestForecastUsageSources(t *testing.T) {
+	const now int64 = 10*86400 + 3600
+	const day = 86400
+	const oldest = now - day
+	empty := metricsstore.ModelCycle{}
+	partial := metricsstore.ModelCycle{TotalTokens: 15, EndsAt: now + 60}
+	observed := metricsstore.ForecastHistory{FirstAt: now - 100, Tokens24: 50, TokensToday: 30}
+	reset := observed
+	reset.LastReset, reset.AfterResetFirst, reset.AfterResetTokens = now-90, now-45, 20
+	missing := reset
+	missing.IncompleteAfterReset, missing.Incomplete24, missing.IncompleteToday = true, true, true
+	for _, tc := range []struct {
+		name            string
+		earliest        int64
+		c               metricsstore.ModelCycle
+		h               metricsstore.ForecastHistory
+		source          string
+		used, end       int64
+		has24, hasToday bool
+	}{
+		{"no logs", 0, empty, metricsstore.ForecastHistory{}, "unknown", 0, 0, false, false},
+		{"partial retention", now - 300, empty, observed, "reconstructed", 50, now - 100 + day, false, false},
+		{"idle with coverage", oldest, empty, metricsstore.ForecastHistory{}, "unused", 0, 0, true, true},
+		{"provisional differs from trailing", oldest, partial, observed, "observed", 15, now + 60, true, true},
+		{"first use after reset", oldest, partial, reset, "anchored", 20, now - 45 + day, true, true},
+		{"anchor intact though day truncated", now - 90, partial, reset, "anchored", 20, now - 45 + day, false, false},
+		{"anchor truncated", now - 80, partial, reset, "observed", 15, now + 60, false, false},
+		{"missing token counts", oldest, partial, missing, "observed", 15, now + 60, false, false},
+		{"idle after reset", oldest, empty, metricsstore.ForecastHistory{LastReset: now - 5, FirstAt: now - 100, Tokens24: 16}, "unused", 0, 0, true, true},
+		{"current rejection wins", oldest, metricsstore.ModelCycle{EndsAt: now + 200, ResetAt: now + 200}, reset, "upstream", 0, now + 200, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := forecastUsage(now, tc.earliest, tc.c, tc.h)
+			if a.CycleSource != tc.source || a.Used != tc.used || a.EndsAt != tc.end ||
+				(a.History24 != nil) != tc.has24 || (a.HistoryToday != nil) != tc.hasToday ||
+				tc.has24 && *a.History24 != tc.h.Tokens24 || tc.hasToday && *a.HistoryToday != tc.h.TokensToday {
+				t.Fatalf("usage = %+v", a)
+			}
+		})
+	}
+}
+
+func TestForecastHistoryIgnoresBalanceAndMergesAliases(t *testing.T) {
+	const now = 1000000
+	data := metricsstore.ForecastData{Earliest: now - 86400, Limits: []metricsstore.ModelCycle{
+		{Model: "kimi-k3", AccountUID: "low-private", TotalTokens: 120},
+		{Model: "kimi-k3-1", AccountUID: "zero-private", TotalTokens: 100},
+	}}
+	catalog := map[string]json.RawMessage{}
+	var statuses []pool.Status
+	for i, uid := range []string{"zero-private", "low-private", "high-private"} {
+		catalog[uid] = json.RawMessage(`[{"ID":"kimi-k3"}]`)
+		statuses = append(statuses, pool.Status{UID: uid, CreditUpdatedAt: now, EffectiveCredits: []float64{0, .1, 9000}[i], InFlight: i})
+		for _, name := range []string{"kimi-k3", "kimi-k3-1"} {
+			data.History = append(data.History, metricsstore.ForecastHistory{AccountUID: uid, Model: name, FirstAt: now - 50, Tokens24: 30, TokensToday: 10, LastReset: now - 30, AfterResetFirst: now - 15, AfterResetTokens: 5})
+		}
+	}
+	view := buildForecast(now, statuses, catalog, data)
+	m := view.Models[0]
+	if len(view.Models) != 1 || m.DailyTokens != 0 || m.Exhausted != 1 || len(m.Accounts) != 2 || m.LimitHistory != (forecastLimitHistory{Count: 2, Min: 100, Median: 110, Max: 120}) {
+		t.Fatalf("independent model settings and history: %+v", m)
+	}
+	for _, a := range m.Accounts {
+		if a.CycleSource != "anchored" || a.Used != 10 || a.InFlight <= 0 || a.History24 == nil || *a.History24 != 60 || a.HistoryToday == nil || *a.HistoryToday != 20 {
+			t.Fatalf("balance changed usage: %+v", a)
+		}
+	}
+	if raw, err := json.Marshal(view); err != nil || strings.Contains(string(raw), "-private") {
+		t.Fatal("forecast leaked account metadata or failed to serialize")
 	}
 }
