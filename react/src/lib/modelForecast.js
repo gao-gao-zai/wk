@@ -18,6 +18,33 @@ const profiles = new Map([
 export const referenceModels = [...profiles.keys()];
 export const horizon = 90 * 24;
 const epsilon = 1e-9;
+export const presetHits = [0, 50, 90];
+
+export function comparisonHits(observed, custom) {
+  const hits = observed == null ? [] : [observed];
+  const choices = [...presetHits, custom].filter(n => n != null).sort((a, b) => a - b);
+  for (const n of choices) {
+    // Only merge arithmetic round-off. A near-100% observation can still cost credits.
+    const hit = n / 100;
+    if (!hits.some(h => sameHit(h, hit))) hits.push(hit);
+  }
+  return hits;
+}
+
+export function sameHit(a, b) {
+  return a != null && b != null && (a === b ||
+    (a > 0 && b > 0 && a < 1 && b < 1 && Math.abs(a - b) <= Number.EPSILON));
+}
+
+export function hasActivity({ sample }) {
+  return sample.requests > 0 || sample.total > 0 || sample.credits > 0;
+}
+
+export function runwayLevel(hours) {
+  if (!Number.isFinite(hours)) return null;
+  if (hours <= 0) return 'empty';
+  return hours < 1 ? 'critical' : hours < 6 ? 'warning' : null;
+}
 
 export function forecastPrices(row) {
   if (row.rates) return { rates: row.rates, source: '手动费率' };
@@ -134,6 +161,7 @@ export function forecastAt(row, basis, hit, now) {
     : null;
   const cap = row.daily_tokens;
   let tokens = 0, credits = 0, creditTokens = 0, dailyLeft = 0, capped = 0, nextCycle = 0;
+  let availableCount = 0, availableCredits = 0, dailyExhausted = 0;
   const accounts = [];
   for (const a of [...row.accounts, ...(row.recovering || [])]) {
     if (!(a.credits > 0)) continue;
@@ -144,6 +172,13 @@ export function forecastAt(row, basis, hit, now) {
     if (a.available_at > now) continue;
     credits += a.credits;
     dailyLeft += left;
+    // Keep depleted accounts in the timeline for later resets, but never
+    // include their balance in the number immediately usable by this model.
+    if (left === 0) dailyExhausted++;
+    if (left > 0 && budget > 0) {
+      availableCount++;
+      availableCredits += a.credits;
+    }
     if (cap && a.ends_at > now && (!nextCycle || a.ends_at < nextCycle)) nextCycle = a.ends_at;
     if (budget != null) {
       tokens += Math.min(left, budget);
@@ -159,6 +194,9 @@ export function forecastAt(row, basis, hit, now) {
     : timeline(accounts, cap, speed, now, price === 0);
   return {
     price, tokens, credits, capped, nextCycle, uncertain,
+    availableCount: price == null && !noCapacity ? null : availableCount,
+    availableCredits: price == null && !noCapacity ? null : availableCredits,
+    dailyExhausted,
     dailyLeft: cap && (credits || !uncertain) ? dailyLeft : null,
     creditTokens: price == null || (!accounts.length && uncertain) ? null : creditTokens,
     hours: tokens === 0 ? 0 : tokens == null ? null : times.hours,

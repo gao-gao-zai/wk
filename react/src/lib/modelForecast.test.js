@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { forecastAt, forecastBasis, forecastPrices, poolRunway } from './modelForecast.js';
+import { comparisonHits, forecastAt, forecastBasis, forecastPrices, hasActivity, poolRunway, runwayLevel, sameHit } from './modelForecast.js';
 
 const sample = {
   requests: 4, total: 1000, input: 800, cached: 400, output: 200, known_input: 800,
@@ -95,6 +95,44 @@ const acct = (credits, used, reset, wake = 0) => ({
 const simulate = (accounts, recovering = [], cap = 100) => forecastAt(
   { ...row, daily_tokens: cap, accounts, recovering },
   { speed: 10, rates: [1e6, 0, 1e6], output: 0 }, 0, now);
+
+test('available accounts only include immediately usable tokens, while balances survive daily reset', () => {
+  const mixed = simulate([acct(15, 99, 3), acct(25, 100, 4), acct(0.1, 0, 2)], [acct(50, 0, 3, 3)]);
+  assert.deepEqual([mixed.availableCount, mixed.availableCredits, mixed.dailyExhausted, mixed.tokens], [1, 15, 1, 1]);
+  const waiting = simulate([acct(110, 101, 2)]);
+  assert.deepEqual([waiting.availableCount, waiting.availableCredits, waiting.credits, waiting.creditHours], [0, 0, 110, 27]);
+  assert.equal(simulate([acct(2, 101, 2)], [], 0).availableCount, 1);
+  assert.equal(forecastAt(row, forecastBasis(row, 3600), null, now).availableCount, null);
+});
+
+test('charges alone keep a model visible without inventing demand', () => {
+  const m = { ...row, sample: { total: 0, requests: 0, credits: 0.002, input: 0, output: 0 } };
+  assert.equal(hasActivity(m), true);
+  assert.equal(forecastBasis(m, 3600).speed, 0);
+  assert.equal(hasActivity({ sample: { ...m.sample, credits: 0 } }), false);
+});
+
+test('comparison merges duplicate observations, presets and custom rates without losing paid near-full hits', () => {
+  assert.deepEqual(comparisonHits(0.5, 50), [0.5, 0, 0.9]);
+  assert.deepEqual(comparisonHits(0, 0), [0, 0.5, 0.9]);
+  assert.deepEqual(comparisonHits(null, null), [0, 0.5, 0.9]);
+  assert.deepEqual(comparisonHits(0.333, 33.3), [0.333, 0, 0.5, 0.9]);
+  assert.ok(sameHit(0.333, 33.3 / 100));
+  assert.equal(sameHit(0.99999, 1), false);
+  assert.equal(sameHit(null, 0), false);
+});
+
+test('alerts use first shortage, skip missing estimates and respect zero-cost daily caps', () => {
+  assert.deepEqual([null, Infinity, 0, 0.99, 1, 5.99, 6].map(runwayLevel),
+    [null, null, 'empty', 'critical', 'warning', 'warning', null]);
+  const free = { speed: 100, rates: [1, 0, 1], output: 0 };
+  const m = { ...row, accounts: [acct(10, 90, 5)] };
+  const limited = forecastAt({ ...m, daily_tokens: 100 }, free, 1, now);
+  assert.equal(limited.hours, 0.1);
+  assert.equal(runwayLevel(limited.hours), 'critical');
+  assert.equal(limited.creditHours, Infinity);
+  assert.equal(forecastAt(m, free, 1, now).tokens, Infinity);
+});
 
 test('first shortage and final exhaustion account for pauses across multiple daily resets', () => {
   const a = simulate([acct(220, 80, 6)]);

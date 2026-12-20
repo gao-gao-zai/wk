@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Alert, App, Button, Checkbox, InputNumber, Modal, Select, Table, Tooltip, Typography } from 'antd';
-import { ReloadOutlined } from '@ant-design/icons';
+import { Alert, App, Button, Checkbox, Drawer, Input, InputNumber, Modal, Segmented, Select, Table, Typography } from 'antd';
+import { DownOutlined, ReloadOutlined, UpOutlined, ClockCircleOutlined, ExclamationCircleOutlined } from '@ant-design/icons';
 import { createLatestQuery } from '../lib/consoleState';
-import { forecastAt, forecastBasis, forecastPrices, horizon, poolRunway, referenceModels } from '../lib/modelForecast';
+import {
+  comparisonHits, forecastAt, forecastBasis, forecastPrices, hasActivity, horizon,
+  poolRunway, presetHits, referenceModels, runwayLevel, sameHit,
+} from '../lib/modelForecast';
 import './modelForecast.css';
 
 const { Text } = Typography;
@@ -49,21 +52,98 @@ function ForecastEditor({ row, api, onClose, onSaved }) {
   </Modal>;
 }
 
-function Scenario({ result, row }) {
-  const { tokens, hours, price, capped, creditTokens, creditHours } = result;
-  const hint = '当前 ' + (tokens === Infinity ? '不限' : fmt(tokens)) + ' token，每百万总 token 约 ' + fmt(price, 4) +
-    ' 积分。计入预计恢复的账号后，积分可买 ' + count(creditTokens) + ' token。当前有 ' + capped + ' 个账号先受日额限制。';
-  const label = tokens == null ? (price == null ? '待补费率' : '可用量未知')
-    : tokens === 0 ? (row.accounts.length ? '当前已用完' : '暂无可用账号')
-      : hours == null ? '缺少速度' : '首次用完 ' + duration(hours);
-  return <Tooltip title={tokens == null ? null : hint}>
-    <div className="model-cycle-lines">
-      <Text strong>{count(tokens)}</Text>
-      <Text type="secondary">{label}</Text>
-      {price === 0 ? <Text type="secondary">模拟零扣费</Text> :
-        creditHours != null && <Text type="secondary">积分耗尽 {duration(creditHours)}</Text>}
+const pct = value => value == null ? '—' : value > 0 && value < 0.0005 ? '<0.1%'
+  : value > 0.9995 && value < 1 ? '>99.9%' : fmt(value * 100, 1) + '%';
+
+function Runway({ hours, tokens, compact = false }) {
+  if (tokens === Infinity) return <span className="forecast-free">零扣费 · 不限时</span>;
+  const level = runwayLevel(hours);
+  if (hours == null) return <Text type="secondary">{tokens == null ? '暂无估计' : '缺少用量速度'}</Text>;
+  const label = tokens === 0 ? '暂不可用' : duration(hours);
+  if (!level) return <strong>{label}</strong>;
+  const urgent = level !== 'warning';
+  return <span className={'forecast-time ' + level}>
+    {urgent ? <ExclamationCircleOutlined /> : <ClockCircleOutlined />}
+    <span>{label}</span>
+    {!compact && level !== 'empty' && <small>{urgent ? '即将用尽' : '余量偏低'}</small>}
+  </span>;
+}
+
+function limitLabel(row) {
+  const { result, basis, accounts } = row;
+  if (!accounts.length) return result.uncertain ? '账号待核实' : row.limited ? '账号限流中' : '暂无可用账号';
+  if (result.dailyLeft === 0) return result.uncertain ? '已知日额用完，部分账号待核实' : '日额已用完';
+  if (!basis.rates) return '待设置费率';
+  if (result.price == null) return '请选择模拟缓存率';
+  if (result.tokens == null) return '可用量未知';
+  if (result.price === 0) return row.daily_tokens ? '零扣费，仍受日额限制' : '不消耗积分';
+  if (result.capped) return result.capped === accounts.length ? '受日额限制' : '部分账号受日额限制';
+  return '受积分限制';
+}
+
+function ModelDetails({ row, custom, now, onEdit, assumptions }) {
+  const { basis, sample, result } = row;
+  const scenarios = comparisonHits(basis.hit, custom).map(hit => ({
+    hit, label: (sameHit(hit, basis.hit) ? '观测 ' : '') + pct(hit),
+    ...forecastAt(row, basis, hit, now),
+  }));
+  const largest = Math.max(1, ...scenarios.map(x => Number.isFinite(x.tokens) ? x.tokens : 0));
+  const separateTimes = scenarios.some(item => item.creditHours != null && item.hours !== item.creditHours);
+  const issues = [
+    [result.dailyExhausted, '日额已用完'], [row.limited, '限流中'], [row.retry_only, '仅知重试时间'], [row.exhausted, '积分耗尽'],
+    [row.unknown, '余额未知'], [row.unverified, '权限未核实'], [row.stale, '余额超过 30 分钟未更新'],
+  ].filter(([n]) => n > 0);
+  return <div className="forecast-details">
+    <div className="forecast-heading">
+      <strong>缓存率对比</strong>
+      <Button size="small" onClick={onEdit}>修改限额与费率</Button>
     </div>
-  </Tooltip>;
+    {assumptions && <div className="forecast-simulation">模拟参数 · {assumptions}</div>}
+    {!basis.rates && <Text type="warning">请填写费率，或在模拟参数中选择参考模型。</Text>}
+    {!basis.speed && <Text type="secondary">缺少用量速度，可在模拟参数中填写每小时用量来估计时间。</Text>}
+    <div className={separateTimes ? 'forecast-compare' : 'forecast-compare compact'}>
+      <div><span>缓存率</span><span>当前可用 token</span><span>可连续使用</span>{separateTimes && <span>积分耗尽</span>}</div>
+      {scenarios.map(item => <div key={item.hit} className={sameHit(item.hit, row.hit) ? 'is-selected' : ''}>
+        <span>{item.label}</span>
+        <span title={Number.isFinite(item.tokens) ? fmt(item.tokens) : undefined}>
+          <b>{count(item.tokens)}</b>
+          {item.tokens != null && <i style={{ width: (item.tokens === Infinity ? 100 : item.tokens / largest * 100) + '%' }} />}
+        </span>
+        <Runway hours={item.hours} tokens={item.tokens} compact />
+        {separateTimes && <span>{item.price === 0 ? '不耗积分' : duration(item.creditHours)}</span>}
+      </div>)}
+    </div>
+    {separateTimes && <Text type="secondary">可连续使用时间算到首次额度不足。积分耗尽时间还计入等待日额重置、账号恢复的时间。</Text>}
+    <strong>账号与额度</strong>
+    <dl>
+      <dt>已确认可用</dt><dd>{result.availableCount == null ? '待确定费率和缓存率'
+        : result.availableCount + ' 个账号 · ' + fmt(result.availableCredits) + ' 积分'}</dd>
+      {result.credits > 0 && result.credits !== result.availableCredits &&
+        <><dt>已知余额合计</dt><dd>{fmt(result.credits)} 积分（含当前不可用部分）</dd></>}
+      <dt>每号日额</dt><dd>{row.daily_tokens ? fmt(row.daily_tokens) + ' token' : '不限额'}</dd>
+      {row.daily_tokens > 0 && <><dt>合计日额余量</dt><dd>{count(result.dailyLeft)} token</dd></>}
+      {result.nextCycle > 0 && <><dt>最早周期重置</dt><dd>{stamp(result.nextCycle)}</dd></>}
+      {row.reset_at > 0 && <><dt>最早预计恢复</dt><dd>{stamp(row.reset_at)}</dd></>}
+      {row.retry_at > 0 && <><dt>最早可重试</dt><dd>{stamp(row.retry_at)}</dd></>}
+      {issues.length > 0 && <><dt>账号状态</dt><dd>{issues.map(([n, text]) => n + ' 个' + text).join(' · ')}</dd></>}
+    </dl>
+    <details className="forecast-pricing">
+      <summary>查看费率与计算依据 · 缓存率 {pct(row.hit)}</summary>
+      <dl>
+        <dt>用量速度</dt><dd>{basis.speed ? count(basis.speed) + ' token / 小时' : '未知'}</dd>
+        <dt>输出占比</dt><dd>{pct(basis.output)}{row.assumedOutput && '（假设）'}</dd>
+        <dt>缓存数据覆盖率</dt><dd>{pct(basis.coverage)}</dd>
+        <dt>可校准请求</dt><dd>{fmt(sample.paid_requests)} / {fmt(sample.requests)}</dd>
+        <dt>计价依据</dt><dd>{basis.source}{basis.tentative && '（低置信）'}</dd>
+        {basis.rates && <><dt>未命中 / 缓存 / 输出</dt><dd>{basis.rates.map(n => fmt(n, 4)).join(' / ')} 积分每百万 token</dd></>}
+        {result.price != null && <>
+          <dt>综合消耗</dt><dd>{fmt(result.price, 4)} 积分每百万 token</dd>
+          <dt>积分可买量</dt><dd>{count(result.creditTokens)} token（含预计恢复账号）</dd>
+          <dt>先受日额限制</dt><dd>{result.capped} 个账号</dd>
+        </>}
+      </dl>
+    </details>
+  </div>;
 }
 
 export default function ModelForecast({ api }) {
@@ -74,6 +154,11 @@ export default function ModelForecast({ api }) {
   const [reference, setReference] = useState(null);
   const [revision, setRevision] = useState(0);
   const [editor, setEditor] = useState(null);
+  const [mode, setMode] = useState('actual');
+  const [more, setMore] = useState(false);
+  const [search, setSearch] = useState('');
+  const [showAll, setShowAll] = useState(false);
+  const [selected, setSelected] = useState(null);
   const [state, setState] = useState(null);
   const loader = useMemo(() => createLatestQuery(setState), []);
   const key = windowHours + ':' + revision;
@@ -90,86 +175,119 @@ export default function ModelForecast({ api }) {
   const data = current?.data;
   const pool = data && poolRunway(data);
   const seconds = data && data.now - data.since;
-  const scenarios = useMemo(() => (data?.models || []).map(row => {
+  const assumptions = [
+    speed != null && fmt(speed) + ' token / 小时',
+    output != null && '输出 ' + fmt(output) + '%',
+    reference && '缺费率时参考 ' + reference,
+  ].filter(Boolean).join(' · ');
+  const simulation = [mode !== 'actual' && ('缓存率 ' + (mode === 'custom'
+    ? custom == null ? '待填写' : custom + '%' : mode + '%')), assumptions].filter(Boolean).join(' · ');
+  const reset = () => {
+    setMode('actual'); setCustom(80); setSpeed(null); setOutput(null); setReference(null);
+  };
+  const rows = useMemo(() => (data?.models || []).map(row => {
     const basis = forecastBasis(row, seconds, speed, output, reference);
-    const scenario = hit => forecastAt(row, basis, hit, data.now);
-    return { ...row, basis, scenario, actual: scenario(basis.hit),
-      preset: new Map([0, 50, 90].map(pct => [pct, scenario(pct / 100)])) };
-  }), [data, seconds, speed, output, reference]);
-  const rows = useMemo(() => scenarios.map(row => ({
-    ...row, custom: custom != null && !row.preset.has(custom) ? row.scenario(custom / 100) : null,
-  })), [scenarios, custom]);
+    const hit = mode === 'actual' ? basis.hit : mode === 'custom' ? (custom == null ? null : custom / 100) : mode / 100;
+    return { ...row, basis, hit, result: forecastAt(row, basis, hit, data.now),
+      assumedOutput: output == null && !(row.sample.input + row.sample.output) };
+  }).sort((a, b) => b.sample.total - a.sample.total), [data, seconds, speed, output, reference, mode, custom]);
+  const details = rows.find(row => row.model === selected);
+  const query = search.trim().toLowerCase();
+  const active = rows.filter(hasActivity);
+  const canFold = !query && mode === 'actual' && active.length > 0 && active.length < rows.length;
+  const filtered = query ? rows.filter(row => row.model.toLowerCase().includes(query))
+    : canFold && !showAll ? active : rows;
   const columns = [
-    { title: '模型 / 单号日额', width: 205, render: (_, row) => <div className="model-cycle-lines model-cycle-id">
+    { title: '模型', render: (_, row) => <div className="model-cycle-lines model-cycle-id">
       <Text strong>{row.model}</Text>
-      <Text type="secondary">{row.daily_tokens ? fmt(row.daily_tokens) + ' token' : '不限额'}</Text>
-      <Button type="link" size="small" className="model-cycle-compare" onClick={() => setEditor(row)}>修改限额与费率</Button>
+      {!row.sample.total && row.sample.credits > 0 && <Text className="forecast-charge">
+        无用量明细 · 实扣 {row.sample.credits < 0.0001 ? '<0.0001' : fmt(row.sample.credits, 4)} 积分
+      </Text>}
+      {row.daily_tokens > 0 && <Text type="secondary">每号每天 {count(row.daily_tokens)}</Text>}
     </div> },
-    { title: '可用积分 / 周期', width: 192, render: (_, row) => <div className="model-cycle-lines">
-      <Text>{fmt(!row.accounts.length && row.actual.uncertain ? null : row.actual.credits)} 分 · {row.accounts.length} 号</Text>
-      {row.daily_tokens > 0 && <Text type="secondary">日额余 {count(row.actual.dailyLeft)}</Text>}
-      {row.limited > 0 && <Text type="warning">{row.limited} 号限流中</Text>}
-      {row.actual.nextCycle > 0 && <Text type="secondary">最早换周期约 {stamp(row.actual.nextCycle)}</Text>}
-      {row.reset_at > 0 && <Text type="secondary">预计最早恢复 {stamp(row.reset_at)}</Text>}
-      {row.retry_only > 0 && <Text type="warning">{row.retry_only} 号仅知可重试 {row.retry_at > 0 && stamp(row.retry_at)}</Text>}
-      {row.exhausted > 0 && <Text type="secondary">{row.exhausted} 号无可用积分</Text>}
-      {row.unknown > 0 && <Text type="warning">{row.unknown} 号余额不明</Text>}
-      {row.unverified > 0 && <Text type="secondary">{row.unverified} 号权限未核实</Text>}
-      {row.stale > 0 && <Text type="warning">{row.stale} 号余额超过 30 分钟</Text>}
+    { title: '缓存率', width: '13%', render: (_, row) => <Text type={row.hit == null ? 'secondary' : undefined}>
+      {row.hit == null ? (mode === 'actual' ? '无样本' : '待填写') : pct(row.hit)}
+    </Text> },
+    { title: simulation ? '模拟可用 token' : '当前可用 token', width: '23%', render: (_, row) => <div className="model-cycle-lines">
+      <strong className="forecast-amount" title={Number.isFinite(row.result.tokens) ? fmt(row.result.tokens) : undefined}>{count(row.result.tokens)}</strong>
+      <Text type={row.result.tokens === 0 ? 'warning' : 'secondary'}>{limitLabel(row)}</Text>
     </div> },
-    { title: '用量与计价', width: 183, render: (_, row) => <div className="model-cycle-lines">
-      <Text>{row.basis.speed ? count(row.basis.speed) + ' token/h' : '暂无用量速度'}</Text>
-      <Text type="secondary">输出 {fmt(100 * row.basis.output, 1)}%{output == null && !(row.sample.input + row.sample.output) && '（假设）'}</Text>
-      <Text type="secondary">可校准 {fmt(row.sample.paid_requests)} / {fmt(row.sample.requests)} 笔</Text>
-      <Text type={row.basis.coverage === 1 ? 'secondary' : 'warning'}>缓存覆盖 {row.basis.coverage == null ? '未知' : fmt(row.basis.coverage * 100, 1) + '%'}</Text>
-      <Tooltip title={'每百万未命中 / 缓存读 / 输出积分 ' + (row.basis.rates?.map(x => fmt(x, 4)).join(' / ') || '未知') +
-        '，实扣样本 ' + fmt(row.sample.paid_requests) + ' / ' + fmt(row.sample.requests)}>
-        <Text type={row.basis.rates && !row.basis.hypothetical && !row.basis.tentative ? 'secondary' : 'warning'}>{row.basis.source}{row.basis.tentative && ' · 低置信'}</Text>
-      </Tooltip>
+    { title: simulation ? '模拟连续使用' : '可连续使用', width: '22%', render: (_, row) => <div className="model-cycle-lines">
+      <Runway hours={row.result.hours} tokens={row.result.tokens} />
+      {row.result.tokens != null && (row.basis.hypothetical || row.basis.tentative || row.assumedOutput ||
+        (mode === 'actual' && row.basis.coverage < 1) || row.result.uncertain || row.stale > 0) &&
+        <Text type="secondary">{row.basis.hypothetical ? '模拟费率' : '数据有限，仅供参考'}</Text>}
     </div> },
-    { title: '观测缓存率', width: 144, render: (_, row) => row.basis.hit == null ? '暂无样本' :
-      <div className="model-cycle-lines"><Text type="secondary">{fmt(row.basis.hit * 100, 1)}%</Text><Scenario result={row.actual} row={row} /></div> },
-    ...[...new Set([0, 50, 90, custom].filter(x => x != null))].sort((a, b) => a - b).map(hit => ({
-      title: '缓存 ' + hit + '%', width: 164,
-      render: (_, row) => <Scenario result={row.preset.get(hit) ?? row.custom} row={row} />,
-    })),
+    { title: '操作', width: 124, render: (_, row) => <div className="forecast-actions">
+      <Button size="small" type="link" aria-label={row.model + ' 对比详情'} onClick={() => setSelected(row.model)}>对比</Button>
+      <Button size="small" type="text" aria-label={row.model + ' 设置限额与费率'} onClick={() => setEditor(row)}>设置</Button>
+    </div> },
   ];
   return <div className="forecast">
-    <div className="model-cycle-filters">
-      <label>历史窗口<Select value={windowHours} onChange={setWindowHours}
-        options={[1, 6, 24].map(value => ({ value, label: '最近 ' + value + ' 小时' }))} /></label>
-      <label>自定义缓存率 (%)<InputNumber value={custom} min={0} max={100} precision={1} onChange={setCustom} /></label>
-      <label>每小时总 token<InputNumber value={speed} min={1} max={1e15} onChange={setSpeed} placeholder="按各模型历史速度" /></label>
-      <label>输出占比 (%)<InputNumber value={output} min={0} max={100} precision={2} onChange={setOutput} placeholder="按历史，无样本用 10%" /></label>
-      <label>无费率模型按此价格试算<Select allowClear value={reference} onChange={setReference}
-        placeholder="不套用其他价格" options={referenceModels.map(value => ({ value, label: value }))} /></label>
-      <Button icon={<ReloadOutlined />} loading={!current || current.loading} onClick={refresh}>刷新预测</Button>
+    <div className="forecast-heading">
+      <strong>整池概览</strong>
+      <div className="forecast-actions">
+        <Select aria-label="历史窗口" value={windowHours} onChange={setWindowHours}
+          options={[1, 6, 24].map(value => ({ value, label: '最近 ' + value + ' 小时' }))} />
+        <Button icon={<ReloadOutlined />} loading={!current || current.loading} onClick={refresh}>刷新</Button>
+      </div>
     </div>
     {current?.error && <Alert type="error" showIcon message="预测读取失败，请刷新重试。" />}
     {data && <>
       <div className="forecast-summary">
-        <div><span>整池已知可用积分</span><strong>{fmt(data.known ? data.credits : null)}</strong>
-          <span>{data.known} 个已知余额 · {data.unknown} 个未知 · {data.stale} 个超过 30 分钟</span></div>
-        <div><span>混合流量每小时耗分</span><strong>{pool.missing > 0 && pool.perHour ? '至少 ' : ''}{fmt(pool.perHour)}</strong>
-          <span>{pool.missing ? fmt(pool.missing) + ' 笔无法定价' : pool.estimated ? '含 ' + fmt(pool.estimated) + ' 笔估算' : '按上游已知实扣'}</span></div>
-        <div><span>整池积分预计可用</span><strong>{duration(pool.hours)}</strong>
-          <span>按原流量持续消耗，不计日额暂停或充值</span></div>
+        <div><span>按当前流量，积分还能用</span><div className="forecast-pool-time"><Runway hours={pool.hours} /></div>
+          <span>{pool.missing ? fmt(pool.missing) + ' 笔无法定价' : '按历史混合流量估算'}</span></div>
+        <div><span>可用积分</span><strong>{fmt(data.known ? data.credits : null)}</strong>
+          <span>{data.known} 个账号余额已知{data.unknown > 0 && ' · ' + data.unknown + ' 个未知'}</span></div>
+        <div><span>每小时消耗积分</span><strong>{pool.missing > 0 && pool.perHour ? '至少 ' : ''}{fmt(pool.perHour)}</strong>
+          <span>{pool.estimated ? '含 ' + fmt(pool.estimated) + ' 笔估算' : '按上游已知实扣'}</span></div>
       </div>
-      <div className="model-cycle-notes">
-        <Text>每个模型单独试算。每格依次显示当前可用 token、首次无额度可用的时间、跨日重置后最终耗尽积分的时间。各模型共用积分，不能相加。</Text>
-        <Text type="secondary">推演按固定速度优先消耗即将重置的日额，额度不足时暂停，恢复后继续。最多推演 90 天，不计未来充值、积分到期或新限流。整池只按历史混合流量外推，不随模拟参数改变。</Text>
-        {seconds < 60 && <Text type="warning">日志覆盖不足一分钟，暂不推算历史速度，可手动指定每小时用量。</Text>}
-        <Text type="secondary">统计区间 {stamp(data.since)} 至 {stamp(data.now)}{seconds < windowHours * 3600 && '（日志未覆盖完整窗口）'}。缓存率按读取量占输入的比例，日额包含输入和输出。按账号分别取积分可买量和周期余量中较小的值。</Text>
-      </div>
+      {seconds < 60 && <Alert type="warning" showIcon message="日志不足一分钟，可在模拟参数中指定每小时用量。" />}
     </>}
-    <Table size="small" rowKey="model" pagination={false} dataSource={rows} loading={!current || current.loading}
-      columns={columns.map(col => ({ ...col, key: col.title, onCell: () => ({ 'data-label': col.title }) }))}
-      scroll={{ x: columns.reduce((total, col) => total + col.width, 0) }} />
-    <div className="model-cycle-notes">
-      <Text type="secondary">仅计已核实可用的账号和扣除保留积分后的余额。已知重置时间的模型限流账号从预计恢复时开始计算，仅有本地重试时间的账号不作恢复假设。密钥分组可能进一步限制可用范围。</Text>
-      <Text type="secondary">日额按每号每模型计算，优先用上游重置时间，否则按首次观测后 24 小时估计。历史缺失或实际周期中途开始记录会高估余量。</Text>
-      <Text type="secondary">观测缓存率只统计缓存字段已知的输入。旧日志中 0 可能代表缺失，按未知处理，覆盖不足时命中率可能偏高。校准仅使用明细完整的实扣请求，样本少或跨峰谷时段可能偏差较大。悬停查看单价与可买量。</Text>
+    <div className="forecast-heading">
+      <strong>模型余量</strong>
+      <Input.Search allowClear aria-label="搜索模型" placeholder="搜索模型" value={search} onChange={e => setSearch(e.target.value)} />
     </div>
+    <div className="forecast-tools">
+      <span>缓存率</span>
+      <Segmented aria-label="缓存率" value={mode} onChange={setMode} options={[
+        { label: '观测值', value: 'actual' }, ...presetHits.map(value => ({ value, label: value + '%' })),
+        { label: '自定义', value: 'custom' },
+      ]} />
+      {mode === 'custom' && <InputNumber aria-label="自定义缓存率" addonAfter="%" value={custom} min={0} max={100} precision={1} onChange={setCustom} />}
+      <Button onClick={() => setMore(!more)} aria-expanded={more}>
+        {more ? '收起参数' : '模拟参数'} {more ? <UpOutlined /> : <DownOutlined />}
+      </Button>
+    </div>
+    {more && <div className="model-cycle-filters">
+      <label>每小时总 token<InputNumber value={speed} min={1} max={1e15} onChange={setSpeed} placeholder="按各模型历史速度" /></label>
+      <label>输出占比 (%)<InputNumber value={output} min={0} max={100} precision={2} onChange={setOutput} placeholder="按历史，无样本用 10%" /></label>
+      <label>无费率时参考<Select allowClear value={reference} onChange={setReference}
+        placeholder="不套用其他价格" options={referenceModels.map(value => ({ value, label: value }))} /></label>
+    </div>}
+    {simulation && <div className="forecast-simulation" role="status">
+      <span><b>模拟中</b> {simulation}</span>
+      <Button type="link" size="small" onClick={reset}>恢复观测值</Button>
+    </div>}
+    <div className="forecast-note">各模型共用积分，余量不能相加。{simulation ? '模拟只影响下方模型，不改变整池概览。' : '点击「对比」查看不同缓存率下的余量。'}</div>
+    <Table size="small" rowKey="model" pagination={false} dataSource={filtered} loading={!current || current.loading}
+      locale={{ emptyText: search.trim() ? '未找到匹配的模型' : '暂无模型' }}
+      columns={columns.map(col => ({ ...col, key: col.title, onCell: () => ({ 'data-label': col.title }) }))} />
+    {canFold && <Button block type="text" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
+      {showAll ? <UpOutlined /> : <DownOutlined />}
+      {showAll ? '收起' : '显示'}其余 {rows.length - active.length} 个近期无用量的模型
+    </Button>}
+    {data && <details className="forecast-notes">
+      <summary>预测依据与数据范围</summary>
+      <p>统计区间 {stamp(data.since)} 至 {stamp(data.now)}{seconds < windowHours * 3600 && '（日志未覆盖完整窗口）'}。{data.stale} 个账号的余额超过 30 分钟未更新。整池按历史混合流量估算，不计日额暂停或未来充值。</p>
+      <p>各模型单独试算。按账号取积分可买量和剩余日额中较小的值，再求和。日额含输入与输出，按上游时间或首次观测后 24 小时重置，记录不完整时可能高估余量。</p>
+      <p>按固定速度优先消耗即将重置的日额，最多推演 90 天。只计已核实账号扣除保留积分后的余额，限流账号在已知恢复时间后计入。密钥分组、积分到期或新限流可能缩短可用时间。</p>
+      <p>实际缓存率只看缓存读取量已知的输入。旧日志中的零值可能代表缺失，覆盖不足时命中率可能偏高。费率按明细完整的实扣记录校准，样本少或跨峰谷时段可能有偏差。</p>
+    </details>}
+    <Drawer open={!!details} title={details?.model} width={620} onClose={() => setSelected(null)}>
+      {details && <ModelDetails row={details} custom={custom} now={data.now} assumptions={assumptions}
+        onEdit={() => { setSelected(null); setEditor(details); }} />}
+    </Drawer>
     {editor && <ForecastEditor row={editor} api={api} onClose={() => setEditor(null)} onSaved={() => { setEditor(null); refresh(); }} />}
   </div>;
 }
