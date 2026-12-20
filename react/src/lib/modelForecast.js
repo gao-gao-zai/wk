@@ -154,23 +154,72 @@ function timeline(accounts, cap, speed, now, free) {
   return { hours: gap ?? end, creditHours: end };
 }
 
+// Snapshot times are Unix seconds. The reporting day is UTC+8, independent
+// of the browser's timezone. Account cycles still reset at their own times.
+export function nextBeijingMidnight(now) {
+  const offset = 8 * 3600;
+  return (Math.floor((now + offset) / 86400) + 1) * 86400 - offset;
+}
+
+// Re-read the server snapshot at a boundary rather than rolling a stale
+// balance forward locally. Hidden rows can still affect the next event.
+export function nextForecastRefresh({ now, models }) {
+  let next = nextBeijingMidnight(now);
+  const consider = at => {
+    if (at > now && at < next) next = at;
+  };
+  for (const row of models) {
+    consider(row.reset_at);
+    consider(row.retry_at);
+    for (const group of [row.accounts, row.recovering || []]) {
+      for (const account of group) {
+        consider(account.available_at);
+        if (row.daily_tokens) consider(account.ends_at);
+      }
+    }
+  }
+  return next;
+}
+
+function quotaToday(account, cap, left, now, midnight) {
+  const ready = Math.max(now, account.available_at || now);
+  if (ready >= midnight) return 0;
+  if (!cap) return Infinity;
+  // At most one reset fits before midnight. The current window can only
+  // contribute if the account is usable before that reset.
+  const reset = account.ends_at;
+  if (!(reset > now && reset < midnight)) return left;
+  return (ready < reset ? left : 0) + cap;
+}
+
 export function forecastAt(row, basis, hit, now) {
   const { rates, output, speed } = basis;
   const price = rates && hit != null
     ? (1 - output) * ((1 - hit) * rates[0] + hit * rates[1]) + output * rates[2]
     : null;
   const cap = row.daily_tokens;
+  const midnight = nextBeijingMidnight(now);
+  let todayTokens = 0, hasTodayQuota = false;
   let tokens = 0, credits = 0, creditTokens = 0, dailyLeft = 0, capped = 0, nextCycle = 0;
+  let readyCredits = 0;
   let availableCount = 0, availableCredits = 0, dailyExhausted = 0;
   const accounts = [];
   for (const a of [...row.accounts, ...(row.recovering || [])]) {
     if (!(a.credits > 0)) continue;
-    const left = cap ? Math.max(0, cap - a.used) : Infinity;
+    const expired = a.ends_at > 0 && a.ends_at <= now;
+    const left = cap ? Math.max(0, cap - (expired ? 0 : a.used || 0)) : Infinity;
     const budget = price > 0 ? Math.floor(a.credits * 1e6 / price) : price === 0 ? Infinity : null;
     accounts.push({ ...a, budget, left });
-    if (budget != null) creditTokens += budget;
-    if (a.available_at > now) continue;
     credits += a.credits;
+    const today = quotaToday(a, cap, left, now, midnight);
+    if (today > 0) hasTodayQuota = true;
+    if (budget != null) {
+      creditTokens += budget;
+      // A reset replenishes the daily quota, never the credit balance.
+      todayTokens += Math.min(today, budget);
+    }
+    if (a.available_at > now) continue;
+    readyCredits += a.credits;
     dailyLeft += left;
     // Keep depleted accounts in the timeline for later resets, but never
     // include their balance in the number immediately usable by this model.
@@ -186,9 +235,13 @@ export function forecastAt(row, basis, hit, now) {
     }
   }
   const uncertain = row.unknown > 0 || row.unverified > 0;
-  const noCapacity = !credits || dailyLeft === 0;
-  if (noCapacity) tokens = uncertain ? null : 0;
-  else if (price == null || (tokens === 0 && uncertain)) tokens = null;
+  const noCapacity = !readyCredits || dailyLeft === 0;
+  function estimate(amount, hasQuota) {
+    if (!hasQuota) return uncertain ? null : 0;
+    if (price == null || (amount === 0 && uncertain)) return null;
+    return amount;
+  }
+  tokens = estimate(tokens, !noCapacity);
   const times = price == null || !accounts.length
     ? { hours: null, creditHours: null }
     : timeline(accounts, cap, speed, now, price === 0);
@@ -197,8 +250,9 @@ export function forecastAt(row, basis, hit, now) {
     availableCount: price == null && !noCapacity ? null : availableCount,
     availableCredits: price == null && !noCapacity ? null : availableCredits,
     dailyExhausted,
-    dailyLeft: cap && (credits || !uncertain) ? dailyLeft : null,
-    creditTokens: price == null || (!accounts.length && uncertain) ? null : creditTokens,
+    dailyLeft: cap && (readyCredits || !uncertain) ? dailyLeft : null,
+    todayTokens: estimate(todayTokens, hasTodayQuota),
+    creditTokens: estimate(creditTokens, accounts.length > 0),
     hours: tokens === 0 ? 0 : tokens == null ? null : times.hours,
     creditHours: times.creditHours === 0 && uncertain ? null : times.creditHours,
   };

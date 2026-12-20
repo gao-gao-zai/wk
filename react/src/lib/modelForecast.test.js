@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { comparisonHits, forecastAt, forecastBasis, forecastPrices, hasActivity, poolRunway, runwayLevel, sameHit } from './modelForecast.js';
+import { comparisonHits, forecastAt, forecastBasis, forecastPrices, hasActivity, nextForecastRefresh, poolRunway, runwayLevel, sameHit } from './modelForecast.js';
 
 const sample = {
   requests: 4, total: 1000, input: 800, cached: 400, output: 200, known_input: 800,
@@ -180,6 +180,7 @@ test('hourly reference agrees with event jumps for staggered daily limits and re
       accounts: list.filter(a => !a.available_at), recovering: list.filter(a => a.available_at) },
     { speed: 1, rates: [1e6, 0, 1e6], output: 0 }, 0, now);
     const state = [...list.filter(a => !a.available_at), ...list.filter(a => a.available_at)];
+    assert.ok(result.tokens <= result.todayTokens && result.todayTokens <= result.creditTokens);
     let gap = null, t = 0;
     while (state.some(a => a.credits > 0) && t < 2160) {
       const at = now + t * 3600;
@@ -197,5 +198,79 @@ test('hourly reference agrees with event jumps for staggered daily limits and re
     }
     assert.equal(result.hours, gap ?? t, 'first gap ' + run);
     assert.equal(result.creditHours, t, 'final depletion ' + run);
+  }
+});
+
+// 23:00 in Beijing. A reset exactly one hour later belongs to the next day.
+const evening = Date.parse('2026-12-31T15:00:00Z') / 1000;
+const midnight = evening + 3600;
+const priced = { speed: 0, rates: [1e6, 0, 1e6], output: 0 };
+const atNight = (accounts, recovering = [], cap = 100, hit = 0, basis = priced) =>
+  forecastAt({ ...row, accounts, recovering, daily_tokens: cap }, basis, hit, evening);
+const quantities = r => [r.tokens, r.todayTokens, r.creditTokens];
+
+test('refresh follows the first live boundary, including hidden models, then Beijing midnight', () => {
+  const a = { ...row, accounts: [{ ends_at: evening + 1 }], daily_tokens: 0 };
+  const b = { ...row, accounts: [{ ends_at: evening + 90 }], daily_tokens: 100,
+    recovering: [{ available_at: evening + 60, ends_at: evening + 40 }],
+    reset_at: evening + 60, retry_at: evening + 10 };
+  const next = now => nextForecastRefresh({ now, models: [a, b] });
+  assert.equal(next(evening), evening + 10);
+  assert.equal(next(evening + 10), evening + 40);
+  assert.equal(next(evening + 40), evening + 60);
+  assert.equal(next(evening + 60), evening + 90);
+  assert.equal(next(evening + 90), midnight);
+  assert.equal(next(midnight), midnight + 86400);
+});
+
+test('credit totals cover the same accounts as total tokens without unlocking them early', () => {
+  const active = { credits: 15, used: 99, ends_at: midnight };
+  const depleted = { credits: 25, used: 100, ends_at: midnight };
+  const later = { credits: 50, used: 95, ends_at: midnight, available_at: evening + 600 };
+  const tomorrow = { credits: 70, used: 100, ends_at: midnight, available_at: midnight };
+  const m = atNight([active, depleted], [later, tomorrow]);
+  assert.deepEqual(quantities(m), [1, 6, 160]);
+  assert.deepEqual([m.credits, m.availableCredits, m.availableCount, m.dailyLeft], [160, 15, 1, 1]);
+  const waiting = atNight([], [later]);
+  assert.deepEqual(quantities(waiting), [0, 5, 50]);
+  assert.deepEqual([waiting.credits, waiting.availableCredits, waiting.dailyLeft], [50, 0, 0]);
+  const uncertain = forecastAt({ ...row, accounts: [], recovering: [later], daily_tokens: 100, unknown: 1 }, priced, 0, evening);
+  assert.deepEqual(quantities(uncertain), [null, 5, 50]);
+  assert.equal(uncertain.dailyLeft, null);
+});
+
+test('today includes usable windows before Beijing midnight, capped once per account', () => {
+  const a = { credits: 300, used: 80, ends_at: midnight - 1 };
+  assert.deepEqual(quantities(atNight([a])), [20, 120, 300]);
+  assert.deepEqual(quantities(atNight([{ ...a, credits: 80 }])), [20, 80, 80]);
+  assert.deepEqual(quantities(atNight([a, { ...a, credits: 10 }])), [30, 130, 310]);
+  assert.deepEqual(quantities(atNight([{ ...a, ends_at: midnight }])), [20, 20, 300]);
+  assert.deepEqual(quantities(atNight([{ ...a, ends_at: evening }])), [100, 100, 300]);
+  assert.deepEqual(quantities(atNight([{ credits: 300, used: 0 }])), [100, 100, 300]);
+  assert.deepEqual(quantities(atNight([a], [], 100, 0.5, { ...priced, speed: 1 })), [20, 120, 600]);
+});
+
+test('today separates current unavailability, reset, and later recovery', () => {
+  const a = { credits: 300, used: 100, ends_at: evening + 600 };
+  const r = atNight([a]);
+  assert.deepEqual(quantities(r), [0, 100, 300]);
+  assert.equal(r.hours, 0);
+  for (const at of [a.ends_at, midnight - 1, midnight, midnight + 1]) {
+    const recovering = [{ ...a, used: 40, available_at: at }];
+    assert.deepEqual(quantities(atNight([], recovering)), [0, at < midnight ? 100 : 0, 300]);
+    assert.deepEqual(quantities(atNight([], recovering, 0)), [0, at < midnight ? 300 : 0, 300]);
+  }
+  assert.deepEqual(quantities(atNight([], [{ ...a, used: 40, available_at: evening + 1 }])), [0, 160, 300]);
+});
+
+test('zero price, missing price and uncertain balances have distinct daily and total amounts', () => {
+  const a = { credits: 300, used: 100, ends_at: midnight };
+  assert.deepEqual(quantities(atNight([a], [], 100, 1)), [0, 0, Infinity]);
+  assert.deepEqual(quantities(atNight([a], [], 0, 1)), [Infinity, Infinity, Infinity]);
+  assert.deepEqual(quantities(atNight([a], [], 100, null)), [0, 0, null]);
+  assert.deepEqual(quantities(atNight([{ ...a, ends_at: midnight - 1 }], [], 100, null)), [0, null, null]);
+  assert.deepEqual(quantities(atNight([], [], 0, null)), [0, 0, 0]);
+  for (const missing of [{ unknown: 1 }, { unverified: 1 }]) {
+    assert.deepEqual(quantities(forecastAt({ ...row, accounts: [], ...missing }, priced, 0, evening)), [null, null, null]);
   }
 });

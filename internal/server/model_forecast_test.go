@@ -127,6 +127,80 @@ func observedForecastCooldown(at int64) pool.ModelCooldownStatus {
 	return pool.ModelCooldownStatus{Until: until, Reason: "429 rate limit code=6004; reset_at=" + until.Format(time.RFC3339)}
 }
 
+func TestModelForecastAccountRecovery(t *testing.T) {
+	const now = 10000
+	const model = "hot"
+	catalog := map[string]json.RawMessage{"a": json.RawMessage(`[{"ID":"hot"}]`)}
+	reset := observedForecastCooldown(now + 60)
+	reserve := 10.0
+	account := pool.Status{
+		UID: "a", CreditUpdatedAt: now, EffectiveCredits: 100,
+		Scheduling: accountpolicy.Scheduling{ReserveCredits: &reserve},
+		Cooling:    true, CoolKind: pool.CoolRateLimit.String(), Until: reset.Until, Reason: reset.Reason,
+	}
+	for _, tc := range []struct {
+		name               string
+		modelReset, retry  int64
+		wantEnd, wantReady int64
+	}{
+		{"account only preserves partial daily usage", 0, 0, 120, 60},
+		{"account after model", 30, 0, 30, 60},
+		{"model after account", 90, 0, 90, 90},
+		{"model retry after both", 30, 100, 30, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := account
+			c := metricsstore.ModelCycle{Model: model, AccountUID: st.UID, EndsAt: now + 120, TotalTokens: 75}
+			if tc.modelReset > 0 {
+				c.ResetAt = now + tc.modelReset
+				c.EndsAt = c.ResetAt
+			}
+			if tc.retry > 0 {
+				st.ModelCooldowns = map[string]pool.ModelCooldownStatus{model: {Until: time.Unix(now+tc.retry, 0)}}
+			}
+			v := buildForecast(now, []pool.Status{st}, catalog, metricsstore.ForecastData{Cycles: []metricsstore.ModelCycle{c}})
+			m := v.Models[0]
+			want := forecastAccount{Credits: 90, Used: 75, EndsAt: now + tc.wantEnd, AvailableAt: now + tc.wantReady}
+			if v.Known != 0 || v.Credits != 0 || len(m.Accounts) != 0 || m.Limited != 1 || m.ResetAt != want.AvailableAt ||
+				len(m.Recovering) != 1 || m.Recovering[0] != want {
+				t.Fatalf("unexpected recovery: %+v, pool credits %v", m, v.Credits)
+			}
+		})
+	}
+
+	data := metricsstore.ForecastData{Samples: []metricsstore.ForecastSample{{Model: model, Total: 1}}}
+	m := buildForecast(now, []pool.Status{account}, nil, data).Models[0]
+	if m.Unverified != 1 || len(m.Recovering) != 0 {
+		t.Fatalf("account recovery does not grant model access: %+v", m)
+	}
+	retry := account
+	retry.ModelCooldowns = map[string]pool.ModelCooldownStatus{model: {Until: time.Unix(now+15, 0)}}
+	m = buildForecast(now, []pool.Status{retry}, catalog, data).Models[0]
+	if m.RetryOnly != 1 || m.RetryAt != now+60 || len(m.Recovering) != 0 || len(m.Accounts) != 0 {
+		t.Fatalf("retry deadline treated as recovery: %+v", m)
+	}
+	for name, change := range map[string]func(*pool.Status){
+		"fallback":  func(s *pool.Status) { s.Reason = "429 rate limit code=6004; reset time unavailable" },
+		"mismatch":  func(s *pool.Status) { s.Until = s.Until.Add(time.Second) },
+		"soft":      func(s *pool.Status) { s.CoolKind = pool.CoolSoft.String() },
+		"exhausted": func(s *pool.Status) { s.CoolKind = pool.CoolHard.String() },
+		"auth":      func(s *pool.Status) { s.AuthUntil = time.Unix(now, 500) },
+		"breaker":   func(s *pool.Status) { s.BreakerUntil = time.Unix(now+1, 0) },
+		"disabled":  func(s *pool.Status) { s.Disabled = true },
+		"reserve":   func(s *pool.Status) { s.EffectiveCredits = reserve },
+		"unknown":   func(s *pool.Status) { s.UnknownCharges = 1 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := account
+			change(&st)
+			m := buildForecast(now, []pool.Status{st}, catalog, data).Models[0]
+			if len(m.Accounts)+len(m.Recovering) != 0 {
+				t.Fatalf("unexpected capacity: %+v", m)
+			}
+		})
+	}
+}
+
 func TestModelForecastAccountEligibility(t *testing.T) {
 	const now = 10000
 	const model = "kimi-k3"

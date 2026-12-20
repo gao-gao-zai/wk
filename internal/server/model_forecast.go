@@ -132,15 +132,24 @@ func buildForecast(now int64, statuses []pool.Status, catalog map[string]json.Ra
 		status    *pool.Status
 		models    map[string]bool // nil when no usable catalog was collected
 		cooldowns map[string]forecastCooldown
+		readyAt   int64
 	}
 	accounts := make([]candidate, 0, len(statuses))
 	for i := range statuses {
 		st := &statuses[i]
 		if st.Disabled || st.Deleting || st.Unattached || len(st.PendingGroups) != 0 ||
-			st.Cooling || st.Until.Unix() > now || st.AuthUntil.Unix() > now || st.BreakerUntil.Unix() > now {
+			forecastDeadline(st.AuthUntil) > now || forecastDeadline(st.BreakerUntil) > now {
 			continue
 		}
 		account := candidate{status: st, cooldowns: forecastCooldowns(st.ModelCooldowns, now)}
+		if until := forecastDeadline(st.Until); st.Cooling || until > now {
+			// Only an explicit upstream deadline establishes future eligibility.
+			// Credit, auth, breaker and local retry timers are not resets.
+			if until <= now || st.CoolKind != pool.CoolRateLimit.String() || !confirmedForecastReset(st.Reason, st.Until) {
+				continue
+			}
+			account.readyAt = until
+		}
 		var infos []upstream.ModelInfo
 		if json.Unmarshal(catalog[st.UID], &infos) == nil && infos != nil {
 			account.models = make(map[string]bool, len(infos))
@@ -208,14 +217,17 @@ func buildForecast(now int64, statuses []pool.Status, catalog map[string]json.Ra
 			points = max(0, points-*reserve)
 		}
 		stale := known && now-st.CreditUpdatedAt > 1800
-		if known {
-			view.Known++
-			view.Credits += points
-			if stale {
-				view.Stale++
+		// The mixed-traffic overview uses the currently eligible pool only.
+		if account.readyAt == 0 {
+			if known {
+				view.Known++
+				view.Credits += points
+				if stale {
+					view.Stale++
+				}
+			} else {
+				view.Unknown++
 			}
-		} else {
-			view.Unknown++
 		}
 		disabled := make(map[string]bool, len(st.Scheduling.DisabledModels))
 		for _, id := range st.Scheduling.DisabledModels {
@@ -241,24 +253,27 @@ func buildForecast(now int64, statuses []pool.Status, catalog map[string]json.Ra
 				m.Exhausted++
 				continue
 			}
-			result := forecastAccount{Credits: points, Used: c.TotalTokens, EndsAt: c.EndsAt}
+			// Account recovery only gates access. It never renews a model's quota.
+			result := forecastAccount{Credits: points, Used: c.TotalTokens, EndsAt: c.EndsAt, AvailableAt: account.readyAt}
 			if reset := max(c.ResetAt, cooldown.resetAt); reset > now {
 				// A persisted pool reset can outlive a failed cycle write. It
 				// supersedes a provisional end; a later local retry does not.
 				result.EndsAt = reset
-				result.AvailableAt = max(reset, cooldown.retryAt)
+				result.AvailableAt = max(account.readyAt, reset, cooldown.retryAt)
+			} else if cooldown.retryAt > now {
+				m.Limited++
+				m.RetryOnly++
+				if retry := max(account.readyAt, cooldown.retryAt); m.RetryAt == 0 || retry < m.RetryAt {
+					m.RetryAt = retry
+				}
+				continue
+			}
+			if result.AvailableAt > now {
 				m.Limited++
 				if m.ResetAt == 0 || result.AvailableAt < m.ResetAt {
 					m.ResetAt = result.AvailableAt
 				}
 				m.Recovering = append(m.Recovering, result)
-			} else if cooldown.retryAt > now {
-				m.Limited++
-				m.RetryOnly++
-				if m.RetryAt == 0 || cooldown.retryAt < m.RetryAt {
-					m.RetryAt = cooldown.retryAt
-				}
-				continue
 			} else {
 				m.Accounts = append(m.Accounts, result)
 			}
@@ -282,6 +297,24 @@ type forecastCooldown struct {
 	retryAt int64
 }
 
+func forecastDeadline(t time.Time) int64 {
+	sec := t.Unix()
+	if t.Nanosecond() != 0 {
+		sec++
+	}
+	return sec
+}
+
+func confirmedForecastReset(reason string, until time.Time) bool {
+	reason, _, _ = strings.Cut(reason, "; model=")
+	_, reset, found := strings.Cut(reason, "; reset_at=")
+	if !found {
+		return false
+	}
+	deadline, err := time.Parse(time.RFC3339, reset)
+	return err == nil && deadline.Equal(until)
+}
+
 func forecastCooldowns(statuses map[string]pool.ModelCooldownStatus, now int64) map[string]forecastCooldown {
 	if len(statuses) == 0 {
 		return nil
@@ -289,25 +322,18 @@ func forecastCooldowns(statuses map[string]pool.ModelCooldownStatus, now int64) 
 	out := make(map[string]forecastCooldown, len(statuses))
 	for model, st := range statuses {
 		id := forecastID(model)
-		until := st.Until.Unix()
-		if st.Until.Nanosecond() != 0 {
-			until++
-		}
+		until := forecastDeadline(st.Until)
 		if id == "" || until <= now {
 			continue
 		}
 		c := out[id]
 		// applyErrorPolicy records a parsed upstream reset in the reason. The
 		// plain 429 and unparseable 6004 paths only set a local retry deadline.
-		reason, _, _ := strings.Cut(st.Reason, "; model=")
-		if _, reset, found := strings.Cut(reason, "; reset_at="); found {
-			if deadline, err := time.Parse(time.RFC3339, reset); err == nil && deadline.Equal(st.Until) {
-				c.resetAt = max(c.resetAt, until)
-				out[id] = c
-				continue
-			}
+		if confirmedForecastReset(st.Reason, st.Until) {
+			c.resetAt = max(c.resetAt, until)
+		} else {
+			c.retryAt = max(c.retryAt, until)
 		}
-		c.retryAt = max(c.retryAt, until)
 		out[id] = c
 	}
 	return out

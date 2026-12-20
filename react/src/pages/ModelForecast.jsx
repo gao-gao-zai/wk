@@ -4,7 +4,7 @@ import { DownOutlined, ReloadOutlined, UpOutlined, ClockCircleOutlined, Exclamat
 import { createLatestQuery } from '../lib/consoleState';
 import {
   comparisonHits, forecastAt, forecastBasis, forecastPrices, hasActivity, horizon,
-  poolRunway, presetHits, referenceModels, runwayLevel, sameHit,
+  nextForecastRefresh, poolRunway, presetHits, referenceModels, runwayLevel, sameHit,
 } from '../lib/modelForecast';
 import './modelForecast.css';
 
@@ -12,7 +12,7 @@ const { Text } = Typography;
 const endpoint = '/admin/model-forecast';
 const fmt = (v, max = 2) => Number.isFinite(v) ? v.toLocaleString('zh-CN', { maximumFractionDigits: max }) : '—';
 const count = n => n === Infinity ? '不限' : n >= 1e8 ? fmt(n / 1e8) + ' 亿' : n >= 1e4 ? fmt(n / 1e4) + ' 万' : fmt(n);
-const stamp = unix => new Date(unix * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const stamp = unix => new Date(unix * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const duration = h => h == null ? '暂无估计' : h > horizon ? '超过 90 天' : h === 0 ? '已用完' : h < 1 / 60 ? '不足 1 分钟'
   : h < 1 ? '约 ' + Math.round(h * 60) + ' 分钟' : h < 24 ? '约 ' + fmt(h, 1) + ' 小时' : '约 ' + fmt(h / 24, 1) + ' 天';
 
@@ -69,8 +69,14 @@ function Runway({ hours, tokens, compact = false }) {
   </span>;
 }
 
+function Amount({ value }) {
+  return <strong className="forecast-amount" title={Number.isFinite(value) ? fmt(value) : undefined}>{count(value)}</strong>;
+}
+
 function limitLabel(row) {
   const { result, basis, accounts } = row;
+  if (result.todayTokens > result.tokens && result.tokens != null) return '现在可用 ' + count(result.tokens);
+  if (result.todayTokens === 0 && result.creditTokens > 0) return '今天暂无额度';
   if (!accounts.length) return result.uncertain ? '账号待核实' : row.limited ? '账号限流中' : '暂无可用账号';
   if (result.dailyLeft === 0) return result.uncertain ? '已知日额用完，部分账号待核实' : '日额已用完';
   if (!basis.rates) return '待设置费率';
@@ -87,7 +93,7 @@ function ModelDetails({ row, custom, now, onEdit, assumptions }) {
     hit, label: (sameHit(hit, basis.hit) ? '观测 ' : '') + pct(hit),
     ...forecastAt(row, basis, hit, now),
   }));
-  const largest = Math.max(1, ...scenarios.map(x => Number.isFinite(x.tokens) ? x.tokens : 0));
+  const largest = Math.max(1, ...scenarios.map(x => Number.isFinite(x.todayTokens) ? x.todayTokens : 0));
   const separateTimes = scenarios.some(item => item.creditHours != null && item.hours !== item.creditHours);
   const issues = [
     [result.dailyExhausted, '日额已用完'], [row.limited, '限流中'], [row.retry_only, '仅知重试时间'], [row.exhausted, '积分耗尽'],
@@ -102,24 +108,27 @@ function ModelDetails({ row, custom, now, onEdit, assumptions }) {
     {!basis.rates && <Text type="warning">请填写费率，或在模拟参数中选择参考模型。</Text>}
     {!basis.speed && <Text type="secondary">缺少用量速度，可在模拟参数中填写每小时用量来估计时间。</Text>}
     <div className={separateTimes ? 'forecast-compare' : 'forecast-compare compact'}>
-      <div><span>缓存率</span><span>当前可用 token</span><span>可连续使用</span>{separateTimes && <span>积分耗尽</span>}</div>
+      <div><span>缓存率</span><span>今天可用</span><span>总可用</span><span>可连续使用</span>{separateTimes && <span>积分耗尽</span>}</div>
       {scenarios.map(item => <div key={item.hit} className={sameHit(item.hit, row.hit) ? 'is-selected' : ''}>
         <span>{item.label}</span>
-        <span title={Number.isFinite(item.tokens) ? fmt(item.tokens) : undefined}>
-          <b>{count(item.tokens)}</b>
-          {item.tokens != null && <i style={{ width: (item.tokens === Infinity ? 100 : item.tokens / largest * 100) + '%' }} />}
+        <span>
+          <Amount value={item.todayTokens} />
+          {item.todayTokens != null && <i style={{ width: (item.todayTokens === Infinity ? 100 : item.todayTokens / largest * 100) + '%' }} />}
         </span>
-        <Runway hours={item.hours} tokens={item.tokens} compact />
-        {separateTimes && <span>{item.price === 0 ? '不耗积分' : duration(item.creditHours)}</span>}
+        <Amount value={item.creditTokens} />
+        <span className="forecast-compare-time" data-label="连续使用"><Runway hours={item.hours} tokens={item.tokens} compact /></span>
+        {separateTimes && <span className="forecast-compare-time" data-label="积分耗尽">{item.price === 0 ? '不耗积分' : duration(item.creditHours)}</span>}
       </div>)}
     </div>
+    <Text type="secondary">单位为 token。今天可用含明日零点前预计恢复的额度（北京时间），总可用按剩余积分跨周期估算。</Text>
     {separateTimes && <Text type="secondary">可连续使用时间算到首次额度不足。积分耗尽时间还计入等待日额重置、账号恢复的时间。</Text>}
     <strong>账号与额度</strong>
     <dl>
-      <dt>已确认可用</dt><dd>{result.availableCount == null ? '待确定费率和缓存率'
+      <dt>现在可用</dt><dd>{count(result.tokens)} token</dd>
+      <dt>当前可用账号</dt><dd>{result.availableCount == null ? '待确定费率和缓存率'
         : result.availableCount + ' 个账号 · ' + fmt(result.availableCredits) + ' 积分'}</dd>
       {result.credits > 0 && result.credits !== result.availableCredits &&
-        <><dt>已知余额合计</dt><dd>{fmt(result.credits)} 积分（含当前不可用部分）</dd></>}
+        <><dt>总可用对应积分</dt><dd>{fmt(result.credits)} 积分{row.recovering?.length > 0 && '（含预计恢复账号）'}</dd></>}
       <dt>每号日额</dt><dd>{row.daily_tokens ? fmt(row.daily_tokens) + ' token' : '不限额'}</dd>
       {row.daily_tokens > 0 && <><dt>合计日额余量</dt><dd>{count(result.dailyLeft)} token</dd></>}
       {result.nextCycle > 0 && <><dt>最早周期重置</dt><dd>{stamp(result.nextCycle)}</dd></>}
@@ -138,7 +147,6 @@ function ModelDetails({ row, custom, now, onEdit, assumptions }) {
         {basis.rates && <><dt>未命中 / 缓存 / 输出</dt><dd>{basis.rates.map(n => fmt(n, 4)).join(' / ')} 积分每百万 token</dd></>}
         {result.price != null && <>
           <dt>综合消耗</dt><dd>{fmt(result.price, 4)} 积分每百万 token</dd>
-          <dt>积分可买量</dt><dd>{count(result.creditTokens)} token（含预计恢复账号）</dd>
           <dt>先受日额限制</dt><dd>{result.capped} 个账号</dd>
         </>}
       </dl>
@@ -173,6 +181,26 @@ export default function ModelForecast({ api }) {
   const refresh = () => setRevision(v => v + 1);
   const current = state?.key === key ? state : null;
   const data = current?.data;
+  useEffect(() => {
+    if (!data) return;
+    const delay = (nextForecastRefresh(data) - data.now) * 1000;
+    const due = Date.now() + delay;
+    let fired = false;
+    const reload = () => {
+      if (fired || document.hidden) return;
+      fired = true;
+      setRevision(v => v + 1);
+    };
+    const resume = () => { if (Date.now() >= due) reload(); };
+    const timer = setTimeout(reload, delay);
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('pageshow', resume);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('pageshow', resume);
+    };
+  }, [data]);
   const pool = data && poolRunway(data);
   const seconds = data && data.now - data.since;
   const assumptions = [
@@ -205,14 +233,15 @@ export default function ModelForecast({ api }) {
       </Text>}
       {row.daily_tokens > 0 && <Text type="secondary">每号每天 {count(row.daily_tokens)}</Text>}
     </div> },
-    { title: '缓存率', width: '13%', render: (_, row) => <Text type={row.hit == null ? 'secondary' : undefined}>
+    { title: '缓存率', width: '10%', render: (_, row) => <Text type={row.hit == null ? 'secondary' : undefined}>
       {row.hit == null ? (mode === 'actual' ? '无样本' : '待填写') : pct(row.hit)}
     </Text> },
-    { title: simulation ? '模拟可用 token' : '当前可用 token', width: '23%', render: (_, row) => <div className="model-cycle-lines">
-      <strong className="forecast-amount" title={Number.isFinite(row.result.tokens) ? fmt(row.result.tokens) : undefined}>{count(row.result.tokens)}</strong>
+    { title: '今天可用', width: '19%', render: (_, row) => <div className="model-cycle-lines forecast-today">
+      <Amount value={row.result.todayTokens} />
       <Text type={row.result.tokens === 0 ? 'warning' : 'secondary'}>{limitLabel(row)}</Text>
     </div> },
-    { title: simulation ? '模拟连续使用' : '可连续使用', width: '22%', render: (_, row) => <div className="model-cycle-lines">
+    { title: '总可用', width: '15%', render: (_, row) => <Amount value={row.result.creditTokens} /> },
+    { title: '可连续使用', width: '20%', render: (_, row) => <div className="model-cycle-lines">
       <Runway hours={row.result.hours} tokens={row.result.tokens} />
       {row.result.tokens != null && (row.basis.hypothetical || row.basis.tentative || row.assumedOutput ||
         (mode === 'actual' && row.basis.coverage < 1) || row.result.uncertain || row.stale > 0) &&
@@ -269,7 +298,7 @@ export default function ModelForecast({ api }) {
       <span><b>模拟中</b> {simulation}</span>
       <Button type="link" size="small" onClick={reset}>恢复观测值</Button>
     </div>}
-    <div className="forecast-note">各模型共用积分，余量不能相加。{simulation ? '模拟只影响下方模型，不改变整池概览。' : '点击「对比」查看不同缓存率下的余量。'}</div>
+    <div className="forecast-note">单位为 token。今天可用含今晚 24:00 前预计恢复的额度（北京时间），总可用按剩余积分跨周期估算。各模型共享积分，不能相加。{simulation && '模拟不影响整池概览。'}</div>
     <Table size="small" rowKey="model" pagination={false} dataSource={filtered} loading={!current || current.loading}
       locale={{ emptyText: search.trim() ? '未找到匹配的模型' : '暂无模型' }}
       columns={columns.map(col => ({ ...col, key: col.title, onCell: () => ({ 'data-label': col.title }) }))} />
@@ -280,11 +309,12 @@ export default function ModelForecast({ api }) {
     {data && <details className="forecast-notes">
       <summary>预测依据与数据范围</summary>
       <p>统计区间 {stamp(data.since)} 至 {stamp(data.now)}{seconds < windowHours * 3600 && '（日志未覆盖完整窗口）'}。{data.stale} 个账号的余额超过 30 分钟未更新。整池按历史混合流量估算，不计日额暂停或未来充值。</p>
-      <p>各模型单独试算。按账号取积分可买量和剩余日额中较小的值，再求和。日额含输入与输出，按上游时间或首次观测后 24 小时重置，记录不完整时可能高估余量。</p>
+      <p>今天可用是从快照时刻到北京时间次日零点前的额度上限，不按流速折减。若日内重置，重置前的余量需提前用完，不能结转。每个账号合并前后两段额度后，最多计入其积分可买量。零点整恢复的额度归次日。</p>
+      <p>模型总可用包括有明确恢复时间的限流账号，不含仅知重试时间的账号。整池概览不计仍在账号级冷却的余额。账号解封不会重置模型日额。日额含输入与输出，按上游时间或首次观测后 24 小时重置，记录不完整时可能高估余量。连续使用时间从现在算到首次中断。</p>
       <p>按固定速度优先消耗即将重置的日额，最多推演 90 天。只计已核实账号扣除保留积分后的余额，限流账号在已知恢复时间后计入。密钥分组、积分到期或新限流可能缩短可用时间。</p>
       <p>实际缓存率只看缓存读取量已知的输入。旧日志中的零值可能代表缺失，覆盖不足时命中率可能偏高。费率按明细完整的实扣记录校准，样本少或跨峰谷时段可能有偏差。</p>
     </details>}
-    <Drawer open={!!details} title={details?.model} width={620} onClose={() => setSelected(null)}>
+    <Drawer open={!!details} title={details?.model} width={700} onClose={() => setSelected(null)}>
       {details && <ModelDetails row={details} custom={custom} now={data.now} assumptions={assumptions}
         onEdit={() => { setSelected(null); setEditor(details); }} />}
     </Drawer>

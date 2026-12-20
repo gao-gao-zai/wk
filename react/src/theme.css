@@ -9,7 +9,7 @@
 
 * { box-sizing: border-box; }
 
-html, body, #root { min-width: 320px; min-height: 100%; }
+html, body, #root { min-width: min(320px, 100%); min-height: 100%; }
 
 body { margin: 0; background: #f5f7fb; color: #172033; }
 
@@ -214,6 +214,18 @@ button, input, textarea, select { font: inherit; }
   .ant-form-inline .ant-form-item { width: 100%; margin-inline-end: 0; }
   .ant-form-inline .ant-form-item-control-input-content > .ant-input { width: 100%; }
   .ant-form-inline > .ant-btn { width: 100%; }
+}
+
+@media (max-width: 410px) {
+  .ant-layout-header.console-header { padding-right: 6px !important; }
+  .ant-layout-header.console-header .ant-space { gap: 3px !important; }
+  .console-header .ant-tag { margin-inline-end: 0; padding-inline: 4px; }
+  .console-header .ant-btn { padding-inline: 7px; }
+}
+
+@media (max-width: 350px) {
+  .console-header .ant-tag { font-size: 11px; }
+  .console-header .ant-btn { width: 30px; padding-inline: 0; }
 }
 
 @media (prefers-reduced-motion: reduce) {

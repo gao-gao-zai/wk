@@ -48,6 +48,8 @@
 .forecast-tools > button { margin-left: auto; }
 .forecast-note { margin: 10px 0 14px; }
 .forecast-amount { font-size: 16px; }
+.forecast-today .forecast-amount, .forecast-compare > div:not(:first-child) > :nth-child(2) { color: #2457c5; }
+.forecast-compare .forecast-amount { font-size: inherit; }
 .forecast-time {
   display: inline-flex;
   justify-self: start;
@@ -115,14 +117,27 @@
 .forecast-details dd { margin: 0; text-align: right; }
 .forecast-pricing { border-top: 1px solid #e8edf4; margin-top: 10px; }
 .forecast-pricing summary { cursor: pointer; padding: 14px 0; color: #2457c5; }
-.forecast-compare.compact > div { grid-template-columns: 1fr 1.6fr 1fr; }
+.forecast-compare.compact > div { grid-template-columns: 1fr 1.2fr 1.2fr 1.2fr; }
 .forecast-compare > div {
   display: grid;
-  grid-template-columns: 1fr 1.4fr 1.2fr 1.2fr;
+  grid-template-columns: 1fr 1.15fr 1.15fr 1.2fr 1.2fr;
   padding: 10px 8px;
   gap: 12px;
   align-items: center;
   border-bottom: 1px solid #e8edf4;
+}
+
+@media (max-width: 600px) {
+  .forecast-compare > div, .forecast-compare.compact > div {
+    grid-template-columns: 1fr 1.1fr 1.1fr;
+  }
+  .forecast-compare > div:first-child > :nth-child(n+4) { display: none; }
+  .forecast-compare-time {
+    display: flex;
+    justify-content: space-between;
+    grid-column: 1 / -1;
+  }
+  .forecast-compare-time::before { content: attr(data-label); color: #667085; }
 }
 .forecast-compare .is-selected { color: #2457c5; background: #f0f5ff; }
 .forecast-compare i {
