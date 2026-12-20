@@ -1,25 +1,27 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { createDashboardLoader } from './dashboardState.js';
+import { useCallback, useEffect, useState } from 'react';
+import { readDashboardSnapshot } from './dashboardState.js';
+import { useStatisticsRefresh } from './useStatisticsRefresh.js';
 
 export function useDashboard(api, windowKey, enabled, sessionSignal) {
-  const [snapshot, setSnapshot] = useState(null), [samples, setSamples] = useState([]);
-  useEffect(() => { setSnapshot(null); setSamples([]); }, [api]);
+  const [samples, setSamples] = useState([]);
   useEffect(() => {
-    const clear = () => { setSnapshot(null); setSamples([]); };
+    const clear = () => setSamples([]);
     sessionSignal?.addEventListener('abort', clear, { once: true });
     return () => sessionSignal?.removeEventListener('abort', clear);
   }, [sessionSignal]);
-  const loader = useMemo(() => createDashboardLoader(result => {
-    setSnapshot({ api, result });
-    if (result.sample) setSamples(current => [...current, { ...result.sample, api }].slice(-24));
-  }), [api]);
-  const refresh = useCallback(() => enabled ? loader.load(api, windowKey, { requestsOnly: true }) : undefined, [loader, api, windowKey, enabled]);
-  useEffect(() => {
-    if (!enabled) return undefined;
-    void refresh(); const timer = setInterval(refresh, 30000);
-    return () => { clearInterval(timer); loader.cancel(); };
-  }, [refresh, loader, enabled]);
-  const result = enabled && snapshot?.api === api && snapshot.result.dashboardScope === windowKey ? snapshot.result : {};
-  return { requestLogs: [], dashboardSummary: null, dashboardError: null, dashboardScope: windowKey, dashboardUntil: null, dashboardLoading: enabled,
-    ...result, metricSamples: samples.filter(sample => sample.api === api), refresh };
+  const appendSample = useCallback(({ sample }) => {
+    setSamples(current => [...current, { ...sample, api, sessionSignal }].slice(-24));
+  }, [api, sessionSignal]);
+  const { data, error, loading, refresh } = useStatisticsRefresh(api, windowKey, enabled, sessionSignal, readDashboardSnapshot, 30000, appendSample);
+  return {
+    requestLogs: data?.requestLogs ?? error?.requestLogs ?? [],
+    dashboardSummary: data?.dashboardSummary ?? null,
+    dashboardError: error ? error.message || '统计加载失败，请刷新重试。' : null,
+    dashboardScope: windowKey,
+    dashboardUntil: data?.dashboardUntil ?? null,
+    dashboardLoading: loading,
+    metricSamples: enabled && !sessionSignal?.aborted
+      ? samples.filter(sample => sample.api === api && sample.sessionSignal === sessionSignal) : [],
+    refresh,
+  };
 }

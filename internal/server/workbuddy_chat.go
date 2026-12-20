@@ -518,6 +518,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			st.status = http.StatusOK
 			w = output.chatWriter(w, passthrough)
 			stats := newChatStatsReaderSince(rc, st.start)
+			stats.liveTraffic = h.cfg.Traffic
 			streamErr := upstream.NewChatOutput(bodyDoc, upstreamHeaderID).Stream(w, stats, passthrough)
 			st.rawTerminal = stats.rawOutcome()
 			st.streamSwitchOK = stats.sawSentinel && stats.sawChoice && !stats.unparsedFrame
@@ -560,6 +561,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			return
 		}
 		aggregateStats := newChatStatsReaderSince(rc, st.start)
+		aggregateStats.liveTraffic = h.cfg.Traffic
 		resp, err := upstream.NewChatOutput(bodyDoc, upstreamHeaderID).Aggregate(aggregateStats)
 		st.workBuddyTiming.firstFrame(st.start, aggregateStats.TTFB())
 		if v, ok := aggregateStats.CreditUsage(); ok {

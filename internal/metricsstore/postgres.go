@@ -18,7 +18,7 @@ import (
 // database connection pool handles concurrent readers and instances.
 type PostgresStore struct {
 	db            *sql.DB
-	mu            sync.RWMutex
+	mu            sync.Mutex
 	requestWrites int
 	retention     atomic.Pointer[Retention]
 }
@@ -346,8 +346,6 @@ func (s *PostgresStore) QueryRequests(filter RequestFilter) ([]RequestRecord, er
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	where, args := requestFilterWhere(filter, "$")
 	rows, err := s.db.Query(`SELECT id, created_at, route, model, mode, status, account_uid, account_region, requested_output_tokens,
 		input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
@@ -372,14 +370,12 @@ func (s *PostgresStore) QueryRequests(filter RequestFilter) ([]RequestRecord, er
 
 // SummarizeRequests aggregates every matching row without a LIMIT cap.
 func (s *PostgresStore) SummarizeRequests(filter RequestFilter) (RequestSummary, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	// Each read uses one PostgreSQL statement snapshot. Taking the writer
+	// mutex here would stall completions for the entire history scan.
 	return summarizeRequests(s.db, filter, "$", s.RetentionPolicy())
 }
 
 func (s *PostgresStore) Snapshot() (Snapshot, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	return readSnapshotPostgres(s.db)
 }
 

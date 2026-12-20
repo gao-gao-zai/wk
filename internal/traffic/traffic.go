@@ -124,6 +124,9 @@ type state struct {
 type Tracker struct {
 	mu                 sync.Mutex
 	flushMu            sync.Mutex
+	live               liveTracker
+	history            [4]historyBlock
+	liveReads          chan struct{}
 	store              Store
 	now                func() time.Time
 	runID              string
@@ -141,6 +144,7 @@ func NewWithClock(store Store, now func() time.Time) *Tracker {
 		panic(err)
 	}
 	t := &Tracker{store: store, now: now, runID: fmt.Sprintf("%x", id), started: started, firstSeen: started,
+		liveReads: make(chan struct{}, 2),
 		states: make(map[entityKey]*state), buckets: make(map[bucketKey]*Bucket)}
 	if store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -203,6 +207,7 @@ func (t *Tracker) Begin(entities ...Entity) *Lease {
 	defer t.mu.Unlock()
 	now := t.now()
 	l := &Lease{tracker: t}
+	live := false
 	seen := make(map[entityKey]bool, len(entities))
 	for _, e := range entities {
 		k := keyOf(e)
@@ -210,6 +215,10 @@ func (t *Tracker) Begin(entities ...Entity) *Lease {
 			continue
 		}
 		seen[k] = true
+		if !live && k.dimension == "total" {
+			t.live.begin(now.Unix())
+			live = true
+		}
 		s := t.states[k]
 		if s == nil {
 			s = &state{entity: e, last: now, lastActivity: now}
@@ -242,7 +251,12 @@ func (l *Lease) End(c Counters) {
 	}
 	l.ended = true
 	now := t.now()
+	live := false
 	for _, k := range l.keys {
+		if !live && k.dimension == "total" {
+			t.live.end(now.Unix(), c)
+			live = true
+		}
 		s := t.states[k]
 		t.advance(s, now)
 		s.active--
@@ -370,7 +384,7 @@ func (t *Tracker) Snapshot(ctx context.Context, window time.Duration) (Snapshot,
 	t.mu.Unlock()
 	if t.store != nil {
 		result.Persistence = "database"
-		saved, err := t.store.Query(ctx, since, now.Unix(), t.runID, overlayStart)
+		saved, err := t.historyRows(ctx, window, since, now.Unix(), overlayStart)
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -382,6 +396,10 @@ func (t *Tracker) Snapshot(ctx context.Context, window time.Duration) (Snapshot,
 			rows[k].Counters.Add(b.Counters)
 		}
 	}
+	return finishSnapshot(result, rows, seconds), nil
+}
+
+func finishSnapshot(result Snapshot, rows map[entityKey]*Row, seconds float64) Snapshot {
 	for _, r := range rows {
 		r.AverageRPM = float64(r.Requests) * 60 / seconds
 		r.AverageConcurrency = r.ConcurrencySeconds / seconds
@@ -409,5 +427,5 @@ func (t *Tracker) Snapshot(ctx context.Context, window time.Duration) (Snapshot,
 		}
 		return a.ID < b.ID
 	})
-	return result, nil
+	return result
 }

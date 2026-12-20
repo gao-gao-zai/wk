@@ -38,7 +38,8 @@ function Console() {
   const [activeSection, setActiveSection] = useState(() => sectionFromHash());
   const [dashboardWindow, setDashboardWindow] = useState('24h');
   const resourceState = useConsoleResources(resources, pageResources(activeSection), !locked);
-  const data = resourceState.get('status').data || { accounts: [], metrics: {}, total: 0, healthy: 0, cooling: 0, disabled: 0 };
+  // Do not turn an unavailable status snapshot into a confirmed empty pool.
+  const data = resourceState.get('status').data || { metrics: {}, total: 0, healthy: 0, cooling: 0, disabled: 0 };
   const models = resourceState.get('models').data?.data || [];
   const configSnapshot = resourceState.get('config').data;
   const config = useMemo(() => configView(configSnapshot), [configSnapshot]);

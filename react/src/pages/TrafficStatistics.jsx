@@ -1,6 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Alert, Button, Card, Input, Select, Space, Statistic, Table, Tabs, Tag, Typography } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
+import { useStatisticsRefresh } from '../lib/useStatisticsRefresh.js';
+import { useLiveTraffic } from '../lib/useLiveTraffic.js';
+import LiveMonitor from './LiveMonitor.jsx';
 
 const { Text, Paragraph } = Typography;
 const WINDOWS = [{ value: '1m', label: '近 1 分钟' }, { value: '5m', label: '近 5 分钟' },
@@ -14,46 +17,35 @@ const decimal = value => Number(value || 0).toLocaleString(undefined, { maximumF
 const percent = value => value == null ? '—' : `${decimal(value)}%`;
 const seconds = value => value == null ? '—' : `${decimal(value / 1000)}s`;
 
-export default function TrafficStatistics({ api, enabled = true, windowKey, onWindowChange }) {
+async function readTrafficSnapshot(api, windowKey, signal) {
+  const data = await api(`/admin/traffic?window=${encodeURIComponent(windowKey)}`, { signal });
+  if (!Array.isArray(data?.rows)) throw new Error('流量统计响应缺少行数据。');
+  return data;
+}
+
+export default function TrafficStatistics({ api, enabled = true, windowKey, onWindowChange, sessionSignal }) {
   const [localWindow, setLocalWindow] = useState('24h');
   const selectedWindow = windowKey || localWindow;
   const [dimension, setDimension] = useState('account');
   const [search, setSearch] = useState('');
-  const [snapshot, setSnapshot] = useState(null);
-  const [error, setError] = useState(null);
-  const [loading, setLoading] = useState(false);
-  const [refreshAt, setRefreshAt] = useState(0);
-  const serial = useRef(0);
-  const controller = useRef(null);
-  const refresh = useCallback(async () => {
-    if (!enabled) return;
-    const current = ++serial.current;
-    controller.current?.abort();
-    const active = new AbortController();
-    controller.current = active;
-    setLoading(true);
-    try {
-      const data = await api(`/admin/traffic?window=${encodeURIComponent(selectedWindow)}`, { signal: active.signal });
-      if (current !== serial.current || active.signal.aborted) return;
-      setSnapshot({ ...data, window: selectedWindow });
-      setError(null);
-      setRefreshAt(Date.now());
-    } catch (err) {
-      if (current !== serial.current || active.signal.aborted) return;
-      setSnapshot(null);
-      setError(err.message || '流量统计加载失败');
-    } finally {
-      if (current === serial.current) setLoading(false);
-    }
-  }, [api, enabled, selectedWindow]);
-
+  const live = useLiveTraffic(api, selectedWindow, enabled, sessionSignal);
+  // Brief reconnects (including normal stream rotation) should not fan out
+  // expensive history queries. Only poll on sustained loss or legacy servers.
+  const [disconnected, setDisconnected] = useState(false);
   useEffect(() => {
-    refresh();
-    const timer = enabled ? setInterval(refresh, 10000) : null;
-    return () => { clearInterval(timer); ++serial.current; controller.current?.abort(); };
-  }, [refresh, enabled]);
-
-  const data = snapshot?.window === selectedWindow && enabled ? snapshot : null;
+    if (live.status !== 'reconnecting') { setDisconnected(false); return; }
+    const timer = setTimeout(() => setDisconnected(true), 15000);
+    return () => clearTimeout(timer);
+  }, [live.status]);
+  const fallback = enabled && ((live.status === 'offline' && !!live.error) || (disconnected && live.status === 'reconnecting'));
+  const poll = useStatisticsRefresh(api, selectedWindow, fallback, sessionSignal, readTrafficSnapshot, 30000);
+  // Retain the last successful fallback while a reconnected stream is still
+  // waiting on its first historical snapshot for this window.
+  const data = enabled && poll.cachedData && (!live.snapshot || poll.cachedData.until > live.snapshot.until)
+    ? poll.cachedData : live.snapshot;
+  const reconnecting = live.status === 'reconnecting' && !disconnected;
+  const error = poll.error || (live.error && !reconnecting ? { message: live.error } : null);
+  const loading = fallback ? poll.loading : !data && !error && enabled;
   const total = data?.rows?.find(row => row.dimension === 'total');
   const rows = (data?.rows || []).filter(row => row.dimension === dimension
     && `${row.name} ${row.id}`.toLowerCase().includes(search.trim().toLowerCase()));
@@ -79,11 +71,15 @@ export default function TrafficStatistics({ api, enabled = true, windowKey, onWi
     ['平均并发', total?.avg_concurrency], ['峰值并发', total?.peak_concurrency]];
 
   return <Space direction="vertical" size="middle" style={{ width: '100%', marginTop: 20 }}>
+    <LiveMonitor points={live.points} status={live.status} updatedAt={live.updatedAt} />
     <Card title="RPM 与并发" extra={<Space wrap>
       {!windowKey && <Select value={selectedWindow} options={WINDOWS} style={{ width: 140 }} onChange={onWindowChange || setLocalWindow} />}
-      <Button icon={<ReloadOutlined />} onClick={refresh} loading={loading} disabled={!enabled}>刷新</Button>
+      {fallback ? <Button icon={<ReloadOutlined />} onClick={poll.refresh} loading={poll.loading}>刷新</Button>
+        : <Text type="secondary">{loading ? '正在汇总历史…' : data ? '按所选时间窗统计' : '等待连接'}</Text>}
     </Space>}>
-      {error && <Alert type="error" showIcon message="流量统计暂不可用" description={error} style={{ marginBottom: 16 }} />}
+      {error && <Alert type={data ? 'warning' : 'error'} showIcon
+        message={fallback && !poll.error ? '暂时改用定时查询' : data ? '流量统计更新失败，已保留上次成功结果' : '流量统计暂不可用'}
+        description={error.message || '流量统计加载失败'} style={{ marginBottom: 16 }} />}
       {data?.partial && <Alert type="info" showIcon message="此窗口的历史尚未完整覆盖" description={`统计从 ${new Date(data.collection_started_at * 1000).toLocaleString()} 开始采集；平均值按实际已采集时段计算，旧日志无法补齐这些维度。`} style={{ marginBottom: 16 }} />}
       {data?.persistence === 'memory' && <Alert type="warning" showIcon message="当前统计保存在内存，服务重启后会重置" style={{ marginBottom: 16 }} />}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))', gap: 16 }}>
@@ -91,7 +87,7 @@ export default function TrafficStatistics({ api, enabled = true, windowKey, onWi
       </div>
       <Paragraph type="secondary" style={{ marginBottom: 0, marginTop: 16 }}>
         实时 RPM：最近 60 秒请求起点数；平均 RPM：窗口请求数 / 分钟数；平均并发按在途占用时长计算，包含空闲时间。窗口起点按分钟对齐。
-        {data && <> 窗口 {new Date(data.effective_since * 1000).toLocaleString()} — {new Date(data.until * 1000).toLocaleString()}。每 10 秒更新。</>}
+        {data && <> 窗口 {new Date(data.effective_since * 1000).toLocaleString()} — {new Date(data.until * 1000).toLocaleString()}。</>}
       </Paragraph>
     </Card>
     <Card title="分维度统计" extra={<Input.Search placeholder="搜索名称或 ID" value={search} onChange={event => setSearch(event.target.value)} allowClear style={{ width: 220 }} />}>
@@ -102,9 +98,9 @@ export default function TrafficStatistics({ api, enabled = true, windowKey, onWi
         {['proxy', 'proxy_group'].includes(dimension) && '按发起请求时选定的代理归属；签到、刷新与探测不计入。'}
         {' '}请求数按发起时间归窗，结果和用量按结束时间归窗；跨窗口请求会造成两者不同。
       </Paragraph>
-      <Table rowKey={row => `${row.dimension}:${row.id}`} columns={columns} dataSource={rows} loading={loading}
+      <Table rowKey={row => `${row.dimension}:${row.id}`} columns={columns} dataSource={rows} loading={loading && !data}
         pagination={{ pageSize: 20, showSizeChanger: true }} scroll={{ x: 2000 }}
-        locale={{ emptyText: error ? '统计不可用，请重试' : '此维度暂无数据' }}
+        locale={{ emptyText: error && !data ? '统计不可用，请重试' : '此维度暂无数据' }}
         expandable={{ expandedRowRender: row => <Space wrap size="large">
           <Text>总 token：{integer(row.total_tokens)}</Text><Text>缓存读取：{integer(row.cache_read_tokens)}</Text>
           <Text>未命中 / 创建输入：{integer(row.cache_write_tokens)}</Text><Text>工具调用：{integer(row.tool_calls)}</Text>
@@ -112,7 +108,7 @@ export default function TrafficStatistics({ api, enabled = true, windowKey, onWi
           <Text>上游积分：{Number(row.credits_upstream || 0).toFixed(4)}</Text><Text>估算积分：{Number(row.credits_estimated || 0).toFixed(4)}</Text>
           <Text>积分未知请求：{integer(row.credit_unknown_requests)}</Text>
         </Space> }} />
-      {data && <Text type="secondary">更新于 {new Date(refreshAt).toLocaleTimeString()} · 分钟汇总独立保留 {data.retention_days} 天 · 并发持续到响应结束</Text>}
+      {data && <Text type="secondary">统计截至 {new Date(data.until * 1000).toLocaleTimeString()} · 分钟汇总独立保留 {data.retention_days} 天 · 并发持续到响应结束</Text>}
     </Card>
   </Space>;
 }

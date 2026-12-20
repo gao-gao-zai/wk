@@ -124,6 +124,7 @@ func (h *Handler) codeArtsChat(w http.ResponseWriter, r *http.Request, original 
 		_ = lease.ReportFailure(attemptCtx, failure)
 	}}
 	stats := newChatStatsReaderSince(reader, st.start)
+	stats.liveTraffic = h.cfg.Traffic
 	output := upstream.NewChatOutput(doc, "")
 	if stream {
 		st.status = 200

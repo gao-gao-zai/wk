@@ -3,6 +3,7 @@ import { CollectionLaunch } from '../components/Collection';
 import GrowthConcurrency from '../components/GrowthConcurrency';
 import { freshness } from '../lib/collection';
 import { createLatestQuery, growthRecoveryError } from '../lib/consoleState';
+import { summarizeWorkBuddyCredits } from '../lib/workBuddyCredits';
 import {
   App, Alert, Button, Card, Drawer, Empty, Input, Popconfirm, Progress,
   Skeleton, Space, Spin, Table, Tag, Tooltip, Typography,
@@ -93,6 +94,7 @@ export default function GrowthTasks({ api, data, refresh }) {
       (account.uid || '').toLowerCase().includes(q)
       || (account.nickname || '').toLowerCase().includes(q));
   }, [accounts, search]);
+  const filteredCredits = useMemo(() => summarizeWorkBuddyCredits(Array.isArray(data.accounts) ? filtered : undefined), [data.accounts, filtered]);
 
   // ---------------------------------------------------------------------------
   // job 轮询：跟踪进行中的任务；结束（done/failed）时停轮询 + 刷新数据。
@@ -612,9 +614,6 @@ export default function GrowthTasks({ api, data, refresh }) {
     </Card>
   );
 
-  // 筛选后的总余额（搜索命中哪些账号就统计哪些）。
-  const filteredCredits = filtered.reduce((sum, account) => sum + Number(account.credits || 0), 0);
-
   // ---------------------------------------------------------------------------
   // 开学季活动卡片（活动期 2026-09-13 ~ 09-24；结束自动隐藏）。
   // ---------------------------------------------------------------------------
@@ -743,7 +742,8 @@ export default function GrowthTasks({ api, data, refresh }) {
         extra={(
           <Space>
             <Input allowClear placeholder="搜索 uid / 昵称" style={{ width: 220 }} value={search} onChange={e => setSearch(e.target.value)} />
-            <Text type="secondary">剩余余额 {filteredCredits.toLocaleString()}</Text>
+            <Text type="secondary">剩余余额{filteredCredits.known > 0 && filteredCredits.unknown > 0 ? '（已知部分）' : ''} {filteredCredits.points === null ? '未知' : filteredCredits.points.toLocaleString(undefined, { maximumFractionDigits: 4 })}</Text>
+            {filteredCredits.unknown > 0 && <Text type="warning">{filteredCredits.unknown.toLocaleString()} 个账号余额未知</Text>}
             <Button icon={<ReloadOutlined />} onClick={refresh}>刷新</Button>
           </Space>
         )}

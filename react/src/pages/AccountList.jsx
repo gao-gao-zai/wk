@@ -7,6 +7,7 @@ import { codeArtsAccountChanges, codeArtsAccountDraft, codeArtsErrorText, codeAr
 import { raccoonBalanceUnconfirmed, raccoonSummary, raccoonRenewalLabel, compatibleProviderGroups, filterProviderAccounts, providerAccountCSV, providerAccountKey, providerAccountPath, providerAccountReason, providerAccountRef, providerAccountsSnapshot, providerAccountState, providerNames, providerStateColors, providerStateNames, runProviderAccountBatch, supportsAccountAction, workBuddyOnly } from '../lib/providerAccounts';
 import { requireCompleteBusiness } from '../lib/managementReceipt';
 import { useConsoleResources } from '../lib/useConsoleResources';
+import { summarizeWorkBuddyCredits } from '../lib/workBuddyCredits';
 import { AccountScheduling, WorkBuddyLabel } from '../components/AccountScheduling';
 import RaccoonAccounts, { RaccoonMetadata } from '../components/RaccoonAccounts';
 import AccountTransfer from '../components/AccountTransfer';
@@ -21,6 +22,17 @@ const localActions = new Set(['enable', 'disable', 'clear-local', 'clear-cooldow
 const fmt = value => typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString() : '未知';
 const json = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 const displayTime = value => value ? new Date(value).toLocaleString() : '未知';
+
+function WorkBuddyCreditTotal({ summary, label, membershipsIncomplete = false }) {
+  const points = membershipsIncomplete && !summary.total ? null : summary.points;
+  const partial = points !== null && (summary.unknown > 0 || membershipsIncomplete);
+  return <>
+    <span>{label}{partial ? '（已知部分）' : ''}</span>
+    <strong>{points === null ? '未知' : points.toLocaleString(undefined, { maximumFractionDigits: 4 })}</strong>
+    {summary.unknown > 0 && <Text type="warning">{fmt(summary.unknown)} 个账号余额未知</Text>}
+    {membershipsIncomplete && <Text type="warning">部分 WorkBuddy 账号分组未知</Text>}
+  </>;
+}
 
 function Expiry({ account }) {
   const remaining = account.expires_at_ms - Date.now();
@@ -65,7 +77,17 @@ export default function AccountList({ api, data, resources }) {
   const selectedAccounts = selected.map(key => byKey.get(key)).filter(account => account && !account.readOnly);
   const detail = byKey.get(detailKey), running = !!job?.running || editingBusy, mutationsBlocked = running || !!listError;
   const rcSummary = useMemo(() => raccoonSummary(accounts), [accounts]);
-  const summary = useMemo(() => { const result = { healthy: 0, cooling: 0, disabled: 0, model_cooling: 0, unavailable: 0, unknown: 0, wbCredits: 0, wbCreditsKnown: false }; const wb = accounts.filter(a => a.provider === 'workbuddy'); result.wbCreditsKnown = !!snapshot?.providers.workbuddy.available && !snapshot.providers.workbuddy.failed && wb.every(a => !!a.credit_updated_at && a.balance_known !== false); accounts.forEach(a => { result[providerAccountState(a)]++; if (a.provider === 'workbuddy' && a.credit_updated_at && a.balance_known !== false) result.wbCredits += Number(a.effective_credits ?? a.credits ?? 0); }); return result; }, [snapshot]);
+  const summary = useMemo(() => {
+    const result = { healthy: 0, cooling: 0, disabled: 0, model_cooling: 0, unavailable: 0, unknown: 0 };
+    for (const account of accounts) result[providerAccountState(account)]++;
+    return result;
+  }, [snapshot]);
+  const wbSource = snapshot?.providers.workbuddy;
+  const wbAvailable = wbSource?.available && !wbSource.failed;
+  const wbCredits = useMemo(() => summarizeWorkBuddyCredits(wbAvailable ? accounts : undefined), [snapshot]);
+  const groupCredits = useMemo(() => wbAvailable && filters.group !== 'all' && ['all', 'workbuddy'].includes(filters.provider)
+    ? summarizeWorkBuddyCredits(filtered) : null, [wbAvailable, filtered, filters.group, filters.provider]);
+  const membershipsIncomplete = !!groupCredits && accounts.some(account => account.provider === 'workbuddy' && !account.groups_known);
   const setFilter = (key, value) => { setFilters(current => ({ ...current, [key]: value })); setSelected([]); setPage(1); };
   const reload = async () => { await Promise.all(['accounts', 'groups'].map(key => resources.load(key))); if (alive.current) setDetailRevision(value => value + 1); };
   const showDetails = account => { setDetailData(null); setDetailKey(account.key); };
@@ -151,7 +173,7 @@ export default function AccountList({ api, data, resources }) {
     {accounts.some(a => a.readOnly) && <Alert type="info" showIcon message="清单包含当前控制台尚不支持的供应商；这些账号只显示摘要，不可选择或操作。" />}
     {listError && <Alert type="error" showIcon message={listError} />}
     {snapshot && Object.entries(snapshot.providers).filter(([, status]) => status.failed || !status.available).map(([provider, status]) => <Alert key={provider} type="warning" showIcon message={providerNames[provider] + '：' + (status.failed ? '账号来源读取失败，当前清单不完整' : status.enabled ? '运行时暂不可用' : '尚未启用') + '。其他供应商的账号仍独立展示。'} />)}
-    <div className="account-summary">{[['all', '全部账号', accounts.length], ['healthy', '可用', summary.healthy], ['cooling', '冷却 / 熔断', summary.cooling], ['disabled', '已停用', summary.disabled]].map(([status, title, value]) => <button key={status} className={'account-summary-card ' + (filters.status === status ? 'active' : '')} disabled={running} onClick={() => setFilter('status', status)}><span>{title}</span><strong>{fmt(value)}</strong></button>)}<div className="account-summary-balance"><span>WorkBuddy 全池剩余积分</span><strong>{summary.wbCreditsKnown ? fmt(summary.wbCredits) : '未知'}</strong></div></div>
+    <div className="account-summary">{[['all', '全部账号', accounts.length], ['healthy', '可用', summary.healthy], ['cooling', '冷却 / 熔断', summary.cooling], ['disabled', '已停用', summary.disabled]].map(([status, title, value]) => <button key={status} className={'account-summary-card ' + (filters.status === status ? 'active' : '')} disabled={running} onClick={() => setFilter('status', status)}><span>{title}</span><strong>{fmt(value)}</strong></button>)}<div className="account-summary-balance"><WorkBuddyCreditTotal summary={wbCredits} label="WorkBuddy 全池剩余积分" /></div></div>
     {snapshot?.providers.raccoon?.available && !snapshot.providers.raccoon.failed && rcSummary.total > 0 &&
       <Space wrap size="middle" style={{ marginBlock: 8 }}>
         <Text strong>小浣熊</Text>
@@ -169,7 +191,9 @@ export default function AccountList({ api, data, resources }) {
       <Select aria-label="分组筛选" value={filters.group} disabled={running} onChange={value => setFilter('group', value)} options={[{ value: 'all', label: '全部分组' }, { value: '__unassigned', label: '未分配分组' }, ...groups.map(group => ({ value: group.name, label: group.name }))]} />
       <Select aria-label="凭证筛选" value={filters.expiry} disabled={running} onChange={value => setFilter('expiry', value)} options={[{ value: 'all', label: '全部凭证' }, { value: 'expired', label: '已过期' }, { value: 'soon', label: '24 小时内到期' }, { value: 'unknown', label: '到期时间未知' }, { value: 'rc_manual', label: '小浣熊 · 需手动更新' }, { value: 'rc_supplied', label: '小浣熊 · 已提供刷新令牌' }]} />
       <Button onClick={() => { setFilters(initialFilters); setSelected([]); setPage(1); }} disabled={running}>重置</Button>
-    </div></Card>
+    </div>
+      {groupCredits && <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', gap: '4px 10px', marginTop: 12 }}><WorkBuddyCreditTotal summary={groupCredits} label="筛选结果中的 WorkBuddy 剩余积分" membershipsIncomplete={membershipsIncomplete} /></div>}
+    </Card>
     {groupsError && <Alert type="warning" message={groupsError} showIcon />}
     {selected.length > 0 && <div className="account-batch-bar"><Space wrap><strong>已选择 {selected.length} 个账号</strong>{selectedWB && <CollectionLaunch api={api} uids={selectedAccounts.map(a => a.uid)} title="已选 WorkBuddy 账号" onComplete={reload}>采集已选</CollectionLaunch>}<Button type="link" disabled={running} onClick={() => setSelected([])}>清空选择</Button><Button disabled={running || filtered.length > 1000} onClick={() => setSelected(filtered.filter(a => !a.readOnly).map(a => a.key))}>选择全部筛选结果（{filtered.length}）</Button></Space><Space wrap>
       {snapshot?.providers.raccoon?.available && selectedAccounts.length > 0 && selectedAccounts.every(a => a.provider === 'raccoon') && <RaccoonMetadata api={api} groups={groups} selected={selectedAccounts} onComplete={reload} disabled={mutationsBlocked} />}

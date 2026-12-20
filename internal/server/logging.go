@@ -467,6 +467,7 @@ func metricsSnapshot() map[string]any {
 // 并记录首个 data 帧的 TTFB；原始字节原样返回给下游透传。
 // 注意：不做 rune 估算，token 数一律采信上游 usage。
 type chatStatsReader struct {
+	liveTraffic      *traffic.Tracker
 	cacheKnown       bool
 	r                io.Reader
 	start            time.Time
@@ -534,6 +535,9 @@ func (s *chatStatsReader) parseSSELine(line string) {
 			// Preserve the fact that a data frame was observed even when the
 			// reader and clock sample fall in the same tick.
 			s.ttfb = time.Nanosecond
+		}
+		if s.liveTraffic != nil {
+			s.liveTraffic.ObserveFirstToken(s.ttfb)
 		}
 	}
 	// Keep the typed decode for ordinary content frames. Decode optional

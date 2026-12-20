@@ -252,6 +252,7 @@ func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[st
 		return
 	}
 	stats := newChatStatsReaderSince(reader, st.start)
+	stats.liveTraffic = h.cfg.Traffic
 	output := upstream.NewChatOutput(doc, "")
 	st.status = 200
 	if stream {

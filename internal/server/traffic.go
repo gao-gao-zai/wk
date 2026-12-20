@@ -242,25 +242,27 @@ func (h *Handler) trafficStats(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_window", "window must be 1m, 5m, 1h, 6h, 24h, 7d or 30d")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	timeout := 5 * time.Second
+	if duration >= 7*24*time.Hour {
+		// A cold scan can cover the entire retained history. Subsequent
+		// polls reuse closed hours while refreshing the sliding edges.
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 	result, err := h.cfg.Traffic.Snapshot(ctx, duration)
 	if err != nil {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "traffic_unavailable", "traffic history is temporarily unavailable")
 		return
 	}
-	// Include idle objects, and retain archived historical objects as well.
-	known := map[string]bool{}
-	for _, row := range result.Rows {
-		known[row.Dimension+"\x00"+row.ID] = true
-	}
+	includeIdleTraffic(&result, h.trafficInventory())
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) trafficInventory() []traffic.Entity {
+	var entities []traffic.Entity
 	add := func(dim, id, name string) {
-		k := dim + "\x00" + id
-		if known[k] {
-			return
-		}
-		known[k] = true
-		result.Rows = append(result.Rows, traffic.Row{Entity: traffic.Entity{Dimension: dim, ID: id, Name: maskPhonesIn(name)}})
+		entities = append(entities, traffic.Entity{Dimension: dim, ID: id, Name: maskPhonesIn(name)})
 	}
 	add("total", "all", "全站")
 	add("proxy", "direct", "直连")
@@ -293,6 +295,21 @@ func (h *Handler) trafficStats(w http.ResponseWriter, r *http.Request) {
 			}
 		})
 	}
+	return entities
+}
+
+func includeIdleTraffic(result *traffic.Snapshot, entities []traffic.Entity) {
+	known := make(map[[2]string]bool, len(result.Rows))
+	for _, row := range result.Rows {
+		known[[2]string{row.Dimension, row.ID}] = true
+	}
+	for _, entity := range entities {
+		k := [2]string{entity.Dimension, entity.ID}
+		if !known[k] {
+			known[k] = true
+			result.Rows = append(result.Rows, traffic.Row{Entity: entity})
+		}
+	}
 	sort.Slice(result.Rows, func(i, j int) bool {
 		a, b := result.Rows[i], result.Rows[j]
 		if a.Dimension != b.Dimension {
@@ -303,5 +320,4 @@ func (h *Handler) trafficStats(w http.ResponseWriter, r *http.Request) {
 		}
 		return a.ID < b.ID
 	})
-	writeJSON(w, http.StatusOK, result)
 }

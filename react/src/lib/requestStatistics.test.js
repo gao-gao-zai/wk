@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildRequestQuery, createLatestRequestLoader, creditCoverage, hasRequestSummary, requestFilterKey, statisticsFromSummary } from './requestStatistics.js';
-import { createDashboardLoader, dashboardView } from './dashboardState.js';
+import { readDashboardSnapshot, dashboardView } from './dashboardState.js';
 
 const summary = (tokens = 100) => ({ requests: 1, successes: 1, failures: 0, input_tokens: tokens,
   output_tokens: 5, total_tokens: tokens + 5, cache_read_tokens: tokens / 2,
@@ -151,45 +151,68 @@ test('all query filters survive a refresh snapshot', () => {
 // Exercise the same module used by the React hook and dashboard view.
 async function dashboardScenario(requestList, errors = {}) {
   const state = { data: { accounts: [], metrics: { requests: 1000, avg_ttfb_ms: 9000 } }, metricSamples: [{ cacheScope: '1h', cacheRate: 99, avgTTFB: 9999 }], dashboardWindow: '24h' };
-  const loader = createDashboardLoader(result => {
-    Object.assign(state, result);
-    if (result.sample) state.metricSamples.push(result.sample);
-  }, () => { state.locked = true; });
-  const api = async url => {
+  const calls = [], signal = new AbortController().signal;
+  const api = async (url, options) => {
+    calls.push(url);
+    assert.equal(options.signal, signal);
     if (url === '/status') { if (errors.status) { await new Promise(resolve => setImmediate(resolve)); throw errors.status; } return state.data; }
     if (url === '/admin/models') { if (errors.models) throw errors.models; return { data: [] }; }
     if (url.startsWith('/requests?')) { if (requestList instanceof Error) throw requestList; return requestList; }
     throw new Error('unexpected mock endpoint');
   };
-  await loader.load(api, '24h');
-  return { state, result: dashboardView(state) };
+  state.dashboardScope = '24h';
+  try {
+    const result = await readDashboardSnapshot(api, '24h', signal, { requestsOnly: !Object.keys(errors).length });
+    Object.assign(state, result);
+    state.metricSamples.push(result.sample);
+  } catch (error) {
+    state.error = error;
+  }
+  return { state, calls, result: dashboardView(state) };
 }
 
 test('dashboard request failure does not display the valid cumulative metrics', async () => {
   const {state,result}=await dashboardScenario(new Error('summary unavailable'));
   assert.equal(result.windowStats,null);
   assert.equal(result.statCards[0][1],undefined);
-  assert.equal(state.dashboardError,'summary unavailable');
-  assert.equal(state.dashboardLoading,false);
+  assert.equal(state.error.message,'summary unavailable');
   assert.equal(state.metricSamples.length,1);
 });
 
-test('dashboard relocks when a concurrent path 403 arrives before authentication 401', async () => {
+test('dashboard batch reports authentication failure when a concurrent path 403 arrives first', async () => {
   const {state}=await dashboardScenario({data:[]}, {
     models:Object.assign(new Error('403'),{status:403}),
     status:Object.assign(new Error('authentication required'),{status:401}),
   });
-  assert.equal(state.locked,true);
-  assert.equal(state.dashboardError,'authentication required');
-  assert.equal(state.dashboardSummary,null);
+  assert.equal(state.error.status,401);
+  assert.equal(state.dashboardSummary,undefined);
 });
 
 test('dashboard TTFB and samples use only the selected window summary', async () => {
-  const {state,result}=await dashboardScenario({data:[],summary:{...summary(),requests:10,
+  const {state,calls,result}=await dashboardScenario({data:[],summary:{...summary(),requests:10,
     ttfb_millis_sum:12000,ttfb_samples:4}});
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /^\/requests\?/);
   assert.equal(result.windowStats.avgTtfb,3000);
   assert.equal(state.metricSamples.at(-1).avgTTFB,3000);
   assert.equal(result.windowSamples.length,1);
   assert.equal(result.windowSamples[0].cacheScope,'24h');
-  assert.equal(state.dashboardError,null);
+  assert.equal(state.error,undefined);
+});
+
+test('a failed dashboard refresh can still display the last successful window summary and trend', () => {
+  const last = { ...summary(), requests: 10, ttfb_millis_sum: 12000, ttfb_samples: 4 };
+  const view = dashboardView({ dashboardScope: '24h', dashboardWindow: '24h', dashboardError: 'timed out',
+    dashboardSummary: last, metricSamples: [{ cacheScope: '24h', avgTTFB: 3000 }], requestLogs: [{ id: 'last' }] });
+  assert.equal(view.summaryForWindow, last);
+  assert.equal(view.windowStats.avgTtfb, 3000);
+  assert.equal(view.windowSamples.length, 1);
+  assert.deepEqual(view.dashboardLogs, [{ id: 'last' }]);
+});
+
+test('a dashboard response missing its summary cannot replace a valid snapshot', async () => {
+  const logs = [{ id: 'request' }];
+  const { state } = await dashboardScenario({ data: logs });
+  assert.deepEqual(state.error.requestLogs, logs);
+  assert.equal(state.dashboardSummary, undefined);
 });

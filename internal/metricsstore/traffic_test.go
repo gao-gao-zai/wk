@@ -187,4 +187,17 @@ func TestTrafficPostgres(t *testing.T) {
 	if r.CacheRate == nil || *r.CacheRate != 20 || r.CacheSamples != 1 {
 		t.Fatalf("PG cache observations: %+v", r)
 	}
+	// Older buckets may omit fields. Keep int64 precision and peak semantics
+	// across those rows, even when a different run overlays the same minute.
+	_, err = db.db.Exec(`INSERT INTO traffic_buckets(run_id, minute, dimension, entity_id, name, data)
+		VALUES ('prior',600,'proxy','node-id','test','{"total_tokens":9007199254740993,"peak_concurrency":3,"credits_estimated":0.25}'),
+		       ('current',600,'proxy','node-id','test','{"requests":999}')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := store.Query(context.Background(), 600, 660, "current", 600)
+	if err != nil || len(rows) != 1 || rows[0].Requests != 1 || rows[0].TotalTokens != 9007199254740993 ||
+		rows[0].PeakConcurrency != 3 || rows[0].CreditsEstimated != 0.25 || rows[0].TTFBMillis != 0.2 {
+		t.Fatalf("mixed historical buckets: %+v, err=%v", rows, err)
+	}
 }

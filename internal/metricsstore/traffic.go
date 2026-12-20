@@ -132,6 +132,7 @@ func (s *TrafficStore) Query(ctx context.Context, since, until int64, overlayRun
 	// The live tracker overlays its own buffered minutes, avoiding double count
 	// even if they were already saved before the latest request completed.
 	parts := []string{"dimension", "entity_id", "MAX(name)"}
+	var columns []string
 	for _, field := range trafficFields {
 		expr := "COALESCE(json_extract(data, '$." + field + "'), 0)"
 		if s.postgres {
@@ -140,7 +141,10 @@ func (s *TrafficStore) Query(ctx context.Context, since, until int64, overlayRun
 			case "ttfb_millis_sum", "latency_millis_sum", "credits_upstream", "credits_estimated", "concurrency_seconds":
 				typ = "double precision"
 			}
-			expr = "COALESCE(CAST(CAST(data AS jsonb)->>'" + field + "' AS " + typ + "), 0)"
+			// Expanding the text once avoids reparsing all counters for every
+			// aggregate. Explicit types retain bigint precision for token counts.
+			columns = append(columns, field+" "+typ)
+			expr = "COALESCE(c."+field+", 0)"
 		}
 		agg := "SUM"
 		if field == "peak_concurrency" {
@@ -148,7 +152,11 @@ func (s *TrafficStore) Query(ctx context.Context, since, until int64, overlayRun
 		}
 		parts = append(parts, agg+"("+expr+")")
 	}
-	query := "SELECT " + strings.Join(parts, ",") + ` FROM traffic_buckets WHERE minute >= ? AND minute <= ?
+	from := " FROM traffic_buckets"
+	if s.postgres {
+		from += " CROSS JOIN LATERAL json_to_record(data::json) AS c(" + strings.Join(columns, ",") + ")"
+	}
+	query := "SELECT " + strings.Join(parts, ",") + from + ` WHERE minute >= ? AND minute <= ?
 		AND NOT (run_id = ? AND minute >= ?) GROUP BY dimension,entity_id`
 	rows, err := s.db.QueryContext(ctx, s.bind(query), since, until, overlayRun, overlayMinute)
 	if err != nil {

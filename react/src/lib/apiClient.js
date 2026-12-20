@@ -33,26 +33,28 @@ export function apiError(body, status) {
 export function createApiClient(headers = {}, fetchRequest = globalThis.fetch, lifecycle = {}) {
   const credentialHeaders = { ...headers };
   let disposed = false;
+  const assertActive = signal => {
+    if (disposed || lifecycle.signal?.aborted || signal?.aborted) throw new DOMException('Request superseded', 'AbortError');
+  };
+  const requestSignal = signal => lifecycle.signal && signal
+    ? AbortSignal.any([lifecycle.signal, signal]) : lifecycle.signal || signal;
   const api = async (path, options = {}) => {
     const { onImportProgress, ...requestOptions } = options;
     const method = (options.method || 'GET').toUpperCase();
     const applies = managementApplies(path, method);
-    const assertActive = () => {
-      if (disposed || lifecycle.signal?.aborted || options.signal?.aborted) throw new DOMException('Request superseded', 'AbortError');
-    };
-    assertActive();
-    const signal = lifecycle.signal ? options.signal ? AbortSignal.any([lifecycle.signal, options.signal]) : lifecycle.signal : options.signal;
+    const signal = requestSignal(options.signal);
+    assertActive(signal);
     let response, body, receipt;
     try {
       response = await fetchRequest(path, {
         ...requestOptions, ...(signal ? { signal } : {}), headers: { ...credentialHeaders, ...(options.headers || {}) },
       });
-      assertActive();
+      assertActive(signal);
       receipt = { management: readManagementReceipt(response, path, method), business: null };
       if (response.ok && onImportProgress && response.headers.get('content-type')?.startsWith('application/x-ndjson')) {
-        body = await readImportProgress(response, progress => { assertActive(); onImportProgress(progress); });
+        body = await readImportProgress(response, progress => { assertActive(signal); onImportProgress(progress); });
       } else body = await response.json().catch(() => ({}));
-      assertActive();
+      assertActive(signal);
       receipt.business = businessReceipt(body, !response.ok);
       if (body && typeof body === 'object') Object.defineProperty(body, MANAGEMENT_RECEIPT, { value: receipt });
       if (applies) lifecycle.onMutation?.({ path, options, receipt });
@@ -68,6 +70,20 @@ export function createApiClient(headers = {}, fetchRequest = globalThis.fetch, l
         receipt: { management: receipt?.management || { applicability: 'unavailable', state: 'unknown' }, business: businessReceipt(null, true) } });
       throw error;
     }
+  };
+  api.openTrafficStream = async (windowKey, { signal: callerSignal } = {}) => {
+    const signal = requestSignal(callerSignal);
+    assertActive(signal);
+    const path = `/admin/traffic/live?window=${encodeURIComponent(windowKey)}`;
+    const response = await fetchRequest(path, {
+      method: 'GET', signal, cache: 'no-store', redirect: 'error',
+      headers: { ...credentialHeaders, Accept: 'text/event-stream' },
+    });
+    if (!response.ok || disposed || signal?.aborted) void response.body?.cancel().catch(() => {});
+    assertActive(signal);
+    if (response.status === 401) lifecycle.onUnauthorized?.();
+    if (!response.ok) throw apiError(null, response.status);
+    return response;
   };
   api.dispose = () => { disposed = true; Object.keys(credentialHeaders).forEach(key => delete credentialHeaders[key]); };
   return api;

@@ -21,9 +21,9 @@ function Sparkline({ values, color = '#356ae6', ariaLabel = '趋势图' }) {
   return <svg className="sparkline" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={ariaLabel}><polyline fill="none" stroke={color} strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" points={points} /></svg>;
 }
 
-export default function DashboardPage({ api, data, dashboard, dashboardWindow, setDashboardWindow, onOpenRequests }) {
+export default function DashboardPage({ api, data, dashboard, dashboardWindow, setDashboardWindow, onOpenRequests, sessionSignal }) {
   const { requestLogs, dashboardSummary, dashboardScope, dashboardError, dashboardLoading, dashboardUntil, metricSamples } = dashboard;
-  const { summaryForWindow, windowStats, windowLabel, windowSamples, dashboardLogs, statCards } = dashboardView({ dashboardScope, dashboardWindow, dashboardError, dashboardSummary, metricSamples, requestLogs, data });
+  const { summaryForWindow, windowStats, windowLabel, windowSamples, dashboardLogs, statCards } = dashboardView({ dashboardScope, dashboardWindow, dashboardSummary, metricSamples, requestLogs, data });
   const requestColumns = [
     { title: '时间', dataIndex: 'created_at', render: value => value ? new Date(value * 1000).toLocaleString() : '-' },
     { title: '端点', dataIndex: 'route', render: value => <Text code>{value || '-'}</Text> },
@@ -77,7 +77,9 @@ export default function DashboardPage({ api, data, dashboard, dashboardWindow, s
                   </Space>
                 </div>
                 {dashboardScope === dashboardWindow && dashboardError && (
-                  <Alert type="error" showIcon message="该窗口统计暂不可用" description={dashboardError} style={{ marginBottom: 12 }} />
+                  <Alert type={summaryForWindow ? 'warning' : 'error'} showIcon
+                    message={summaryForWindow ? '该窗口统计更新失败，已保留上次成功结果' : '该窗口统计暂不可用'}
+                    description={dashboardError} style={{ marginBottom: 12 }} />
                 )}
                 {(dashboardLoading || (dashboardScope === dashboardWindow && dashboardUntil)) && (
                   <Paragraph type="secondary">{dashboardLoading ? '正在更新统计… ' : ''}{dashboardScope === dashboardWindow && dashboardUntil ? `统计截至 ${new Date(dashboardUntil * 1000).toLocaleString()}` : ''}</Paragraph>
@@ -86,7 +88,8 @@ export default function DashboardPage({ api, data, dashboard, dashboardWindow, s
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(170px,1fr))', gap: 16, marginBottom: 20 }}>
                   {statCards.map(([label, value, color, formatter]) => <Card key={label}><Statistic title={label} value={value == null ? '-' : formatter ? formatter(value) : fmt(value)} valueStyle={{ color }} /></Card>)}
                 </div>
-                <Card className="trend-card" title="性能趋势" extra={<Text type="secondary">该窗口最近 {windowSamples.length} 次刷新</Text>}>
+                <TrafficStatistics api={api} windowKey={dashboardWindow} sessionSignal={sessionSignal} />
+                <Card className="trend-card" title="历史窗口趋势" style={{ marginTop: 20 }} extra={<Text type="secondary">该窗口最近 {windowSamples.length} 次刷新</Text>}>
                   <div className="trend-grid">
                     <div className="trend-layout">
                       <div>
@@ -118,7 +121,6 @@ export default function DashboardPage({ api, data, dashboard, dashboardWindow, s
                 >
                   <Table rowKey="id" columns={requestColumns} dataSource={dashboardLogs} pagination={{ pageSize: 10 }} scroll={{ x: 1480 }} locale={{ emptyText: '暂无请求记录' }} />
                 </Card>
-                <TrafficStatistics api={api} enabled={true} windowKey={dashboardWindow} />
               </>
 
   );
