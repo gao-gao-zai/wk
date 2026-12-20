@@ -52,6 +52,12 @@ func IsAccountRestriction(body string) bool {
 	return ok && kind == ErrAccountDisabled
 }
 
+// HasRestrictionWarning vetoes a credit-based retry on contradictory
+// wording. Text alone is never grounds for disabling the account.
+func HasRestrictionWarning(body []byte) bool {
+	return accountRestrictionText(restrictionEnvelopeText(body))
+}
+
 func accountRestrictionText(text string) bool {
 	if strings.Contains(text, "request illegal") ||
 		strings.Contains(text, "账号存在异常行为") || strings.Contains(text, "账户存在异常行为") {

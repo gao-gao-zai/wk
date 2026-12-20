@@ -13,6 +13,7 @@ import (
 	"workbuddy2api/internal/pool"
 )
 
+var errPinExhausted = errors.New("cache-bound account has exhausted credits")
 var errPinUnavailable = errors.New("cache-bound account unavailable")
 var errPinDeadline = errors.New("cache-bound account admission deadline exceeded")
 var errNewCachePin = errors.New("protected prefix discovered during admission")
@@ -29,6 +30,20 @@ func (c *chatRoute) rememberPin(states []pool.RoutingState) {
 	}
 }
 
+func (c *chatRoute) pinExhausted(ctx context.Context, held *auth.Auth) (bool, error) {
+	if c.pinnedUID == "" || held != nil && held.UID != c.pinnedUID {
+		return false, nil
+	}
+	checkCtx, cancel := c.beforeSend(ctx)
+	defer cancel()
+	return c.h.cfg.Pool.ConfirmedExhaustionContext(checkCtx, c.pinnedUID, c.model, held)
+}
+
+// Temporarily opening selection does not restart the original pin budget.
+func (c *chatRoute) hasPinBudget() bool {
+	return c.pinnedUID != "" || c.exhaustedPin != ""
+}
+
 // A pin can be discovered on a later prefix check. Its clock always starts
 // before the first pool read and is never restarted by a new ticket.
 func (c *chatRoute) pinDeadline() time.Time {
@@ -36,7 +51,7 @@ func (c *chatRoute) pinDeadline() time.Time {
 }
 
 func (c *chatRoute) pinExpired() bool {
-	if c.pinnedUID == "" || time.Now().Before(c.pinDeadline()) {
+	if !c.hasPinBudget() || time.Now().Before(c.pinDeadline()) {
 		return false
 	}
 	c.queueReason = context.DeadlineExceeded.Error()
@@ -46,7 +61,7 @@ func (c *chatRoute) pinExpired() bool {
 
 // Never pass this derived context to the HTTP request that owns the stream.
 func (c *chatRoute) beforeSend(ctx context.Context) (context.Context, context.CancelFunc) {
-	if c.pinnedUID == "" {
+	if !c.hasPinBudget() {
 		return ctx, func() {}
 	}
 	return context.WithDeadline(ctx, c.pinDeadline())
@@ -71,6 +86,13 @@ func (c *chatRoute) authorize(r *http.Request, a *auth.Auth) error {
 		return err
 	}
 	if !ok {
+		confirmed, err := c.pinExhausted(ctx, a)
+		if err != nil {
+			return err
+		}
+		if confirmed {
+			return errPinExhausted
+		}
 		return pool.ErrRouteScopeRevoked
 	}
 	if c.pinExpired() {
@@ -88,8 +110,11 @@ func (c *chatRoute) rejectAdmission(w http.ResponseWriter, r *http.Request, st *
 	case errors.Is(err, pool.ErrRouteScopeRevoked):
 		rejectScope(w, st)
 		return
-	case errors.Is(err, errPinUnavailable) || errors.Is(err, errPinDeadline) || errors.Is(err, context.DeadlineExceeded) && c.pinExpired():
+	case errors.Is(err, errPinExhausted) || errors.Is(err, errPinUnavailable) || errors.Is(err, errPinDeadline) || errors.Is(err, context.DeadlineExceeded) && c.pinExpired():
 		code, message = "cache_account_unavailable", "cache-bound account unavailable; no alternate account was used"
+		if c.exhaustedPin != "" {
+			message = "cache-bound account unavailable after credit exhaustion"
+		}
 	}
 	st.status = status
 	setRequestError(st, code, message)
@@ -123,7 +148,7 @@ func (c *chatRoute) compareOutput(chosen string, plans []cacheroute.Plan, states
 
 func (c *chatRoute) admissionLogFields() string {
 	r := c.h.cacheRouter
-	out := fmt.Sprintf(" entry_best_cache=%d strongest_cache=%d primary_cache=%d eligible_accounts=%d pinned=%t", c.entryBest, c.strongest, c.primaryEstimate, c.eligible, c.pinnedUID != "")
+	out := fmt.Sprintf(" entry_best_cache=%d strongest_cache=%d primary_cache=%d eligible_accounts=%d pinned=%t", c.entryBest, c.strongest, c.primaryEstimate, c.eligible, c.hasPinBudget())
 	if q := c.queueSample; !q.CheckedAt.IsZero() {
 		out += fmt.Sprintf(" queue_target_hash=%s pre_queue_ms=%d queue_ahead=%d queue_active=%d queue_deadline_ms=%d", r.Hash(q.UID), stageMillis(c.started, q.CheckedAt), q.Ahead, q.InFlight, stageMillis(c.started, q.Deadline))
 	}
@@ -132,6 +157,9 @@ func (c *chatRoute) admissionLogFields() string {
 	}
 	if c.pinnedUID != "" {
 		out += fmt.Sprintf(" pin_hash=%s pin_budget_ms=%d pin_inflight=%d pin_waiters=%d", r.Hash(c.pinnedUID), r.Config().PinnedWaitTimeout.Milliseconds(), c.pinHint.InFlight, c.pinHint.Waiting)
+	}
+	if c.exhaustedPin != "" {
+		out += " exhausted_pin_hash=" + r.Hash(c.exhaustedPin)
 	}
 	if c.firstRank.uid != "" {
 		out += fmt.Sprintf(" time_shadow_hash=%s time_shadow_ms=%d time_shadow_samples=%d", r.Hash(c.firstRank.uid), c.firstRank.ms, c.firstRank.samples)

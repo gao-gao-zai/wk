@@ -148,6 +148,22 @@ func (p *Pool) routingStatesLocked(model string, allow map[string]bool) []Routin
 	return out
 }
 
+// ConfirmedExhaustionContext is only needed after a failed reservation or
+// dispatch check. Check the current cooldown, not a routing hint or balance.
+func (p *Pool) ConfirmedExhaustionContext(ctx context.Context, uid, model string, held *auth.Auth) (bool, error) {
+	var confirmed bool
+	if err := p.readCurrentContext(ctx, func() {
+		e := p.byUID[uid]
+		now := time.Now()
+		confirmed = e != nil && (held == nil || held == e.a) && !e.disabled && !e.deleting &&
+			!e.authRecovering && !now.Before(e.authUntil) && e.policyBlock(model) == "" &&
+			e.confirmedExhaustion && e.coolKind == CoolHard && now.Before(e.until)
+	}); err != nil {
+		return false, err
+	}
+	return confirmed, p.SharedError()
+}
+
 // Tenant rotation prevents multiple session IDs from buying more queue turns.
 // Within each tenant, sessions rotate. Aging overrides cache priority and
 // rotation so cold/older requests cannot be indefinitely overtaken.

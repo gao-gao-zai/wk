@@ -64,6 +64,7 @@ func (p *Pool) stateAccountOfLocked(e *entry) stateAccount {
 		Reason:              e.reason,
 		Until:               e.until,
 		CoolKind:            e.coolKind,
+		ConfirmedExhaustion: e.confirmedExhaustion,
 		ModelCooldowns:      saveModelCooldowns(e.modelCooldowns),
 		SuccessCount:        e.successCount,
 		ErrTotal:            e.errTotal,

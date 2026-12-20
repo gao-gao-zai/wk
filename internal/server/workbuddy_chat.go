@@ -174,6 +174,19 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 		st.finishTrafficAttempt(counters)
 	}
 
+	// A concurrent request can exhaust the pinned account between the slot
+	// grant and the last dispatch check. Only a proven non-send can retry.
+	retryBeforeSend := func(attempt *inference.Attempt, err error) bool {
+		exhausted := errors.Is(err, errPinExhausted)
+		attempt.Complete(accountpolicy.NotSent, exhausted)
+		finishHeld()
+		if !exhausted || !attempt.CanRetry() {
+			return false
+		}
+		route.exhaustedPin = route.pinnedUID
+		return true
+	}
+
 	for {
 		attempt, beginErr := execution.Begin()
 		if beginErr != nil {
@@ -229,6 +242,9 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			}
 
 			if err := route.authorize(r, acct); err != nil {
+				if errors.Is(err, errPinExhausted) && retryBeforeSend(attempt, err) {
+					continue
+				}
 				route.rejectAdmission(w, r, st, err)
 				return
 			}
@@ -289,6 +305,9 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			return
 		}
 		if err := route.authorize(r, acct); err != nil {
+			if errors.Is(err, errPinExhausted) && retryBeforeSend(attempt, err) {
+				continue
+			}
 			route.rejectAdmission(w, r, st, err)
 			return
 		}
@@ -330,9 +349,11 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 		})
 		st.workBuddyTiming.finishHTTP(time.Now(), status)
 		if terr != nil && !admitted && !st.execution.OutputStarted() && (gateErr != nil || route.pinExpired() || r.Context().Err() != nil) {
-			attempt.Complete(accountpolicy.NotSent, false)
-			finishHeld()
+			retry := retryBeforeSend(attempt, gateErr)
 			st.finishTrafficAttempt(traffic.Counters{Completed: 1, Failures: 1})
+			if retry {
+				continue
+			}
 			if gateErr == nil {
 				gateErr = errPinDeadline
 			}
@@ -437,7 +458,11 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			if class.AccountRestriction {
 				healthy = h.regionHealthy(acct.Region())
 			}
-			h.applyErrorPolicy(acct.UID, routeModel, kind, bodyText)
+			if class.CreditExhausted && !knownCharge {
+				h.cfg.Pool.ConfirmCreditExhaustion(acct.UID)
+			} else {
+				h.applyErrorPolicy(acct.UID, routeModel, kind, bodyText)
+			}
 			if kind == upstream.ErrAccountDisabled {
 				// An explicit account restriction is a stop signal for this
 				// request. Do not expose another account to the same payload.
@@ -483,6 +508,9 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 				writeOpenAIError(w, st.status, "upstream_result_unknown", "upstream result is unknown; request was not replayed")
 				setRequestError(st, "upstream_result_unknown", "upstream result is unknown; request was not replayed")
 				return
+			}
+			if class.CreditExhausted && route.pinnedUID == acct.UID && attempt.CanRetry() {
+				route.exhaustedPin = acct.UID
 			}
 			continue
 		}
@@ -618,7 +646,7 @@ func (h *Handler) workBuddyChat(w http.ResponseWriter, r *http.Request, body []b
 			return
 		}
 	}
-	if route.pinnedUID != "" && lastErr == nil {
+	if route.hasPinBudget() && lastErr == nil {
 		route.rejectAdmission(w, r, st, errPinUnavailable)
 		return
 	}

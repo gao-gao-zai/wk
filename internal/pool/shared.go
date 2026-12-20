@@ -73,7 +73,7 @@ func (m *poolMutex) lockContext(ctx context.Context) error {
 }
 
 func (m *poolMutex) lockForRoute(ctx context.Context, route RouteRequest) error {
-	if route.NoAlternatives && ctx.Done() != nil {
+	if (route.NoAlternatives || route.CreditReplacement) && ctx.Done() != nil {
 		return m.lockContext(ctx)
 	}
 	m.Lock()
@@ -512,7 +512,7 @@ func (s *sharedPool) restoreAt(p *Pool, r sharedState, sampledAt time.Time) {
 			}
 		}
 		v := account.State
-		e := &entry{a: a, credentialGeneration: account.CredentialGeneration, disableCause: v.DisableCause, policy: loadPolicy(v.Scheduling), label: v.Label, unknownCharges: v.UnknownCharges, chargeRevision: v.ChargeRevision, pendingGroups: v.PendingGroups, deleting: v.Deleting, credits: v.Credits, capacitySize: v.CapacitySize, capacityRemain: v.CapacityRemain, capacityUsed: v.CapacityUsed, cycleCapacitySize: v.CycleCapacitySize, cycleCapacityRemain: v.CycleCapacityRemain, cycleCapacityUsed: v.CycleCapacityUsed, creditUpdatedAt: v.CreditUpdatedAt, disabled: v.Disabled, reason: v.Reason, until: v.Until, coolKind: v.CoolKind, modelCooldowns: loadModelCooldownsAt(v.ModelCooldowns, sampledAt), successCount: v.SuccessCount, errTotal: v.ErrTotal, lastErr: v.LastErr, lastSuccess: v.LastSuccess, riskStrikes: v.RiskStrikes, authUntil: v.AuthUntil, spent: account.Spent, lastUsed: account.LastUsed, breakerUntil: account.BreakerUntil, fails: account.Fails, retryCount: account.RetryCount, authRecoveryID: account.RecoveryID, authRecovering: account.Recovering}
+		e := &entry{a: a, credentialGeneration: account.CredentialGeneration, disableCause: v.DisableCause, policy: loadPolicy(v.Scheduling), label: v.Label, unknownCharges: v.UnknownCharges, chargeRevision: v.ChargeRevision, pendingGroups: v.PendingGroups, deleting: v.Deleting, credits: v.Credits, capacitySize: v.CapacitySize, capacityRemain: v.CapacityRemain, capacityUsed: v.CapacityUsed, cycleCapacitySize: v.CycleCapacitySize, cycleCapacityRemain: v.CycleCapacityRemain, cycleCapacityUsed: v.CycleCapacityUsed, creditUpdatedAt: v.CreditUpdatedAt, disabled: v.Disabled, reason: v.Reason, until: v.Until, coolKind: v.CoolKind, confirmedExhaustion: v.ConfirmedExhaustion, modelCooldowns: loadModelCooldownsAt(v.ModelCooldowns, sampledAt), successCount: v.SuccessCount, errTotal: v.ErrTotal, lastErr: v.LastErr, lastSuccess: v.LastSuccess, riskStrikes: v.RiskStrikes, authUntil: v.AuthUntil, spent: account.Spent, lastUsed: account.LastUsed, breakerUntil: account.BreakerUntil, fails: account.Fails, retryCount: account.RetryCount, authRecoveryID: account.RecoveryID, authRecovering: account.Recovering}
 		e.firstAdmissionDeferred = account.FirstAdmissionDeferred
 		next[uid] = e
 	}
@@ -669,8 +669,9 @@ func (p *Pool) acquireShared(ctx context.Context, model string, r RouteRequest, 
 		for k, v := range tried {
 			excluded[k] = v
 		}
+		now := time.Now()
 		for uid, e := range p.byUID {
-			if e.a.Snapshot().FilePath == "" {
+			if e.a.Snapshot().FilePath == "" || r.CreditReplacement && !e.healthyForModel(model, now) {
 				excluded[uid] = true
 			}
 		}

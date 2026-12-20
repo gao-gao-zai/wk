@@ -1,5 +1,6 @@
 # WorkBuddy2API 并行重构路线图
 
+- 2026-12-20 基于 `a8a6774` 增加 [大缓存原号额度耗尽时换号](05-storage.md#wb-pin-credit-20261220)，其余锁号条件与等待预算不变，未上线。
 - 2026-12-19 基于 `3a62bb9` 调整 [WorkBuddy 调度](05-storage.md#workbuddy-routing-20261219)，覆盖首次分配、缓存锁号、派发截止和 [首段有效输出](04-protocol.md#workbuddy-output-20261219)。详见 [集成及隔离验证](00-integration.md#workbuddy-scheduler-20261219)，未上线。
 - 2026-12-19 完成转换器八项复审修复和回归，已在 `tyy32` [二次验收](04-protocol.md#二次验收)，未部署。
 - 2026-12-19 基于 `158cec2` 完成 [Anthropic Messages 契约重构](04-protocol.md#2026-12-19--anthropic-messages-契约重构) 和 [换号确认调整](05-storage.md#2026-12-19--anthropic-换号确认边界)。已在 `tyy32` 隔离验证，未部署。

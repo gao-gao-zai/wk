@@ -19,6 +19,9 @@ type RouteRequest struct {
 	// NoAlternatives disables soft-reservation alternatives for this request.
 	// It never changes authorization and is not part of persisted route state.
 	NoAlternatives bool `json:"-"`
+	// A replacement for an exhausted pin may only use healthy accounts.
+	// The original admission deadline is still in force during selection.
+	CreditReplacement bool `json:"-"`
 }
 
 type AdmissionConfig struct {
@@ -356,6 +359,35 @@ func (p *Pool) rankRouteLocked(model string, r RouteRequest, tried, allow map[st
 		}
 	}
 	return best
+}
+
+// AcquireLocalReplacement is the cold path after all warm choices have
+// been considered. Keep normal scoring but never fall back to cooling UIDs.
+func (p *Pool) AcquireLocalReplacement(ctx context.Context, model string, r RouteRequest, tried, allow map[string]bool, useRoute bool) (*auth.Auth, error) {
+	if p.SharedEnabled() {
+		return nil, errors.New("shared admission requires an explicit request lease")
+	}
+	if err := p.mu.lockContext(ctx); err != nil {
+		return nil, err
+	}
+	defer p.mu.Unlock()
+	model = normalizeModel(model)
+	now := time.Now()
+	if useRoute {
+		uid := p.recommendRouteLocked(model, r, tried, allow, now)
+		return p.pickAndAcquireByUIDForRouteLocked(uid, model, r, tried, allow), nil
+	}
+	eligible := map[string]bool{}
+	for uid := range p.byUID {
+		if p.readyRouteLocked(uid, model, tried, allow, now) {
+			eligible[uid] = true
+		}
+	}
+	a := p.pickForModelAllowLocked(model, tried, eligible)
+	if a != nil {
+		p.byUID[a.UID].inFlight.Add(1)
+	}
+	return a, nil
 }
 
 func (p *Pool) PickAndAcquireRoute(model string, r RouteRequest, tried, allow map[string]bool) *auth.Auth {

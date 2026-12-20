@@ -27,6 +27,7 @@ type chatRoute struct {
 	firstPending       bool
 	lease              session.Lease
 	pinnedUID          string // request-scoped, survives scope rechecks and retries
+	exhaustedPin       string // only the matching pin can be replaced
 	started            time.Time
 	pinHint            pool.RoutingState
 	strongest          int
@@ -56,13 +57,13 @@ func (c *chatRoute) admissionEnabled() bool {
 	return c.h.cacheRouter != nil && !c.h.cacheRouter.Config().Shadow
 }
 func (c *chatRoute) request(related bool) pool.RouteRequest {
-	return pool.RouteRequest{Tenant: c.tenant, Session: c.key, Prefix: c.trace.Root, Related: related, NoAlternatives: c.pinnedUID != ""}
+	return pool.RouteRequest{Tenant: c.tenant, Session: c.key, Prefix: c.trace.Root, Related: related, NoAlternatives: c.pinnedUID != "", CreditReplacement: c.exhaustedPin != ""}
 }
 func (c *chatRoute) pickUID(ctx context.Context, uid string, related bool, tried, allow map[string]bool) *auth.Auth {
 	if c.authorityErr != nil {
 		return nil
 	}
-	if c.pinnedUID != "" {
+	if c.hasPinBudget() {
 		claimCtx, cancel := c.beforeSend(ctx)
 		defer cancel()
 		if p := c.h.cfg.Pool; !p.SharedEnabled() {
@@ -305,8 +306,17 @@ func (c *chatRoute) acquire(ctx context.Context, tried, allow map[string]bool) (
 		if c.pinExpired() {
 			return nil, nil
 		}
+		if c.exhaustedPin != "" && c.exhaustedPin == c.pinnedUID {
+			if tried == nil {
+				tried = make(map[string]bool)
+			}
+			tried[c.exhaustedPin] = true
+			// Reuse normal prefix selection, soft reservations and wait
+			// gradients. A new large match is protected by routePlans.
+			c.pinnedUID, c.pinHint = "", pool.RoutingState{}
+		}
 		acct, err := c.acquireOnce(ctx, tried, allow)
-		if errors.Is(err, errNewCachePin) {
+		if errors.Is(err, errNewCachePin) || errors.Is(err, errPinExhausted) {
 			continue
 		}
 		if err != nil {
@@ -337,6 +347,13 @@ func (c *chatRoute) acquire(ctx context.Context, tried, allow map[string]bool) (
 func (c *chatRoute) routePlans(states []pool.RoutingState, tried map[string]bool) []cacheroute.Plan {
 	r := c.h.cacheRouter
 	if c.pinnedUID == "" {
+		if c.exhaustedPin != "" {
+			for i := range states {
+				if states[i].Unattached {
+					states[i].Healthy = false
+				}
+			}
+		}
 		plans, best := r.PlansWithBest(c.lease.UID, c.trace, states, tried)
 		c.strongest = max(c.strongest, best.CacheTokens)
 		if !c.admissionEnabled() || best.CacheTokens <= noSwitchAbove {
@@ -359,12 +376,26 @@ func (c *chatRoute) routePlans(states []pool.RoutingState, tried map[string]bool
 	return nil
 }
 
+func (c *chatRoute) candidateStates(ctx context.Context, allow map[string]bool) ([]pool.RoutingState, error) {
+	p := c.h.cfg.Pool
+	if c.exhaustedPin != "" {
+		return p.RoutingStatesContext(ctx, c.model, allow)
+	}
+	states := p.RoutingStates(c.model, allow)
+	return states, p.SharedError()
+}
+
 func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]bool) (*auth.Auth, error) {
 	if c.authorityErr != nil {
 		return nil, c.authorityErr
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if c.exhaustedPin != "" {
+		var cancel context.CancelFunc
+		ctx, cancel = c.beforeSend(ctx)
+		defer cancel()
 	}
 	if c.firstPending {
 		if len(tried) == 0 {
@@ -386,8 +417,9 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 		}
 		states = []pool.RoutingState{c.pinHint}
 	} else {
-		states = p.RoutingStates(c.model, allow)
-		if err := p.SharedError(); err != nil {
+		var err error
+		states, err = c.candidateStates(ctx, allow)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -406,6 +438,9 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 				c.shadowUID = plan.UID
 			} else {
 				remaining := cfg.WaitTimeout - c.wait
+				if c.exhaustedPin != "" {
+					remaining = min(remaining, time.Until(c.pinDeadline()))
+				}
 				if c.pinnedUID != "" {
 					remaining = time.Until(c.pinDeadline())
 					if remaining <= 0 {
@@ -497,6 +532,16 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 						}
 						return nil, err
 					}
+					if c.pinnedUID != "" && errors.Is(waitErr, pool.ErrAccountUnavailable) {
+						confirmed, err := c.pinExhausted(ctx, nil)
+						if err != nil {
+							return nil, err
+						}
+						if confirmed {
+							c.exhaustedPin = c.pinnedUID
+							return nil, errPinExhausted
+						}
+					}
 					// A concurrent completion may have established a large
 					// prefix while the ticket was queued. A suggested alternate
 					// must never escape such a pin, even on a later retry.
@@ -546,7 +591,11 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 					// Budget exhausted/queue full: reconsider warm accounts
 					// before permitting a cold availability fallback.
 					if remaining <= 0 {
-						plans = c.routePlans(p.RoutingStates(c.model, allow), tried)
+						fresh, err := c.candidateStates(ctx, allow)
+						if err != nil {
+							return nil, err
+						}
+						plans = c.routePlans(fresh, tried)
 						if c.pinnedUID != "" {
 							return nil, errNewCachePin
 						}
@@ -572,16 +621,23 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 		if c.authorityErr != nil {
 			return nil, c.authorityErr
 		}
+		useRoute := c.admissionEnabled() && !c.h.cacheRouter.Config().ProtectionDisabled
 		if p.SharedEnabled() {
 			var lease pool.Lease
-			acct, lease, c.authorityErr = p.AcquireShared(c.model, c.request(false), tried, allow, "", c.admissionEnabled() && !c.h.cacheRouter.Config().ProtectionDisabled)
+			if c.exhaustedPin != "" {
+				acct, lease, c.authorityErr = p.AcquireSharedContext(ctx, c.model, c.request(false), tried, allow, "", useRoute)
+			} else {
+				acct, lease, c.authorityErr = p.AcquireShared(c.model, c.request(false), tried, allow, "", useRoute)
+			}
 			if acct != nil {
 				if c.poolLeases == nil {
 					c.poolLeases = map[string]pool.Lease{}
 				}
 				c.poolLeases[acct.UID] = lease
 			}
-		} else if c.admissionEnabled() && !c.h.cacheRouter.Config().ProtectionDisabled {
+		} else if c.exhaustedPin != "" {
+			acct, c.authorityErr = p.AcquireLocalReplacement(ctx, c.model, c.request(false), tried, allow, useRoute)
+		} else if useRoute {
 			acct = p.PickAndAcquireRoute(c.model, c.request(false), tried, allow)
 		} else {
 			acct = p.PickAndAcquireForModelAllow(c.model, tried, allow)
@@ -597,7 +653,14 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 		c.releaseBeforeDispatch(ctx, acct.UID)
 		return nil, err
 	}
-	if !queuedPrimaryHealthy && c.key != "" && c.lease.UID != "" && acct.UID != c.lease.UID {
+	// Once admitted, the replacement is protected too. Another refusal
+	// cannot cause an arbitrary third dispatch or publish a new binding.
+	if c.exhaustedPin != "" && c.pinnedUID == "" {
+		c.pinnedUID = acct.UID
+		c.rememberPin(states)
+	}
+	// A credit replacement must complete before it can publish a new binding.
+	if c.exhaustedPin == "" && !queuedPrimaryHealthy && c.key != "" && c.lease.UID != "" && acct.UID != c.lease.UID {
 		healthy := p.HealthyForModel(c.lease.UID, c.model) && (allow == nil || allow[c.lease.UID])
 		if err := p.SharedError(); err != nil {
 			c.releaseBeforeDispatch(ctx, acct.UID)

@@ -140,6 +140,7 @@ type entry struct {
 	lastErr                time.Time // 最近一次错误时间
 	lastSuccess            time.Time // 最近一次成功时间
 	coolKind               CoolKind
+	confirmedExhaustion    bool      // only meaningful for an active hard cooldown
 	until                  time.Time // 冷却截止（即时冷却：CoolSoft / CoolRateLimit / CoolHard）
 	disabled               bool
 	reason                 string
@@ -294,6 +295,7 @@ type stateAccount struct {
 	Reason              string                    `json:"reason,omitempty"`
 	Until               time.Time                 `json:"until,omitempty"`
 	CoolKind            CoolKind                  `json:"cool_kind"`
+	ConfirmedExhaustion bool                      `json:"confirmed_exhaustion,omitempty"`
 	ModelCooldowns      map[string]modelCooldown  `json:"model_cooldowns,omitempty"`
 	SuccessCount        int64                     `json:"success_count,omitempty"`
 	// err_total 累计错误计数。旧版 err_count（连续错误）仍可读：加载时映射到 err_total，
@@ -1327,6 +1329,17 @@ func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason strin
 // CoolRateLimit 是兼容旧调用点的账号级明确限流状态：它不参与全冷却兜底，且不喂熔断器。
 // 新的带模型请求应使用 CooldownModelUntil，将窗口隔离到具体模型。
 func (p *Pool) CooldownUntil(uid string, kind CoolKind, until time.Time, reason string) {
+	p.cooldownUntil(uid, kind, until, reason, false)
+}
+
+// ConfirmCreditExhaustion records provider evidence atomically with the
+// existing penalty. A low balance estimate or a generic hard cooldown is
+// insufficient to move requests that are already waiting on this account.
+func (p *Pool) ConfirmCreditExhaustion(uid string) {
+	p.cooldownUntil(uid, CoolHard, nextDay4AM(time.Now()), "余额不足", true)
+}
+
+func (p *Pool) cooldownUntil(uid string, kind CoolKind, until time.Time, reason string, confirmed bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
@@ -1334,6 +1347,10 @@ func (p *Pool) CooldownUntil(uid string, kind CoolKind, until time.Time, reason 
 		if kind == CoolRateLimit && !e.until.IsZero() && e.until.After(until) && time.Now().Before(e.until) {
 			until = e.until
 		}
+		// A late ambiguous error in the same hard-cooldown window cannot
+		// erase stronger evidence, nor can it extend it to a new window.
+		sameWindow := kind == CoolHard && e.coolKind == CoolHard && e.until.Unix() == until.Unix() && time.Now().Before(e.until)
+		e.confirmedExhaustion = confirmed || sameWindow && e.confirmedExhaustion
 		e.until = until
 		e.coolKind = kind
 		if kind == CoolHard {
@@ -1460,6 +1477,7 @@ func (p *Pool) Enable(uid string) bool {
 	e.reason = ""
 	e.until = time.Time{}
 	e.coolKind = 0
+	e.confirmedExhaustion = false
 	e.modelCooldowns = nil
 	e.fails = 0
 	e.retryCount = 0
@@ -1509,6 +1527,7 @@ func (p *Pool) ClearCooldown(uid string) bool {
 	e.authRecovering = false
 	e.until = time.Time{}
 	e.coolKind = 0
+	e.confirmedExhaustion = false
 	e.modelCooldowns = nil
 	e.breakerUntil = time.Time{}
 	e.fails = 0
@@ -1550,6 +1569,7 @@ func (p *Pool) reviveCoolingLocked(e *entry, credits int64) {
 	e.credits = credits
 	e.until = time.Time{}
 	e.coolKind = 0
+	e.confirmedExhaustion = false
 	e.reason = ""
 }
 
@@ -1914,6 +1934,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			reason:              s.Reason,
 			until:               s.Until,
 			coolKind:            s.CoolKind,
+			confirmedExhaustion: s.ConfirmedExhaustion,
 			modelCooldowns:      loadModelCooldowns(s.ModelCooldowns),
 			successCount:        s.SuccessCount,
 			errTotal:            errTotal,

@@ -1,6 +1,7 @@
 package workbuddy
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -17,6 +18,7 @@ type ResponseClass struct {
 	Kind               upstream.ErrKind
 	WAF                bool
 	AccountRestriction bool
+	CreditExhausted    bool // unambiguous refusal, stronger than the cooldown heuristic
 }
 
 func ClassifyResponse(status int, body []byte) ResponseClass {
@@ -26,7 +28,71 @@ func ClassifyResponse(status int, body []byte) ResponseClass {
 	}
 	waf := upstream.IsWAFBlock(status, body)
 	delivery, retry := replayEvidence(status, body, kind, waf)
-	return ResponseClass{Kind: kind, WAF: waf, Delivery: delivery, AllowsRetry: retry, AccountRestriction: upstream.IsAccountRestriction(string(body))}
+	restricted := upstream.IsAccountRestriction(string(body))
+	exhausted := (status == http.StatusTooManyRequests || status == http.StatusPaymentRequired) &&
+		(kind == upstream.ErrHardCredit || kind == upstream.ErrSoftRate) &&
+		delivery == accountpolicy.Refused && retry && !waf && !restricted &&
+		upstream.BusinessCode(body) == 14018 && unambiguousCreditRefusal(body, 8) && !upstream.HasRestrictionWarning(body)
+	if exhausted {
+		// An indented or quoted nested code can miss the legacy substring match.
+		kind = upstream.ErrHardCredit
+	}
+	return ResponseClass{Kind: kind, WAF: waf, Delivery: delivery, AllowsRetry: retry, AccountRestriction: restricted, CreditExhausted: exhausted}
+}
+
+// BusinessCode validates the JSON and finds the first provider code. Inspect
+// all envelope branches before relaxing a pin. A map alone would silently
+// discard duplicate keys, including conflicting codes or billing evidence.
+func unambiguousCreditRefusal(body []byte, depth int) bool {
+	d := json.NewDecoder(bytes.NewReader(body))
+	if start, err := d.Token(); err != nil || start != json.Delim('{') || depth == 0 {
+		return false
+	}
+	seen := map[string]bool{}
+	for d.More() {
+		key, err := d.Token()
+		var raw json.RawMessage
+		if err != nil || d.Decode(&raw) != nil {
+			return false
+		}
+		name := strings.ToLower(key.(string))
+		if seen[name] {
+			return false
+		}
+		seen[name] = true
+		switch name {
+		case "usage", "credit", "credits", "credits_consumed", "choices":
+			return false
+		case "code":
+			var code json.Number
+			if json.Unmarshal(raw, &code) != nil {
+				return false
+			}
+			switch code.String() {
+			case "14018", "0", "402", "429":
+			default:
+				return false
+			}
+		case "type":
+			var typ string
+			if json.Unmarshal(raw, &typ) != nil || invalidRequestType(typ) {
+				return false
+			}
+		case "data", "error", "response":
+			if !unambiguousCreditRefusal(raw, depth-1) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func invalidRequestType(text string) bool {
+	switch text {
+	case "invalid_request", "invalid_request_error", "invalid_messages", "invalid_tool_history":
+		return true
+	}
+	return false
 }
 
 // Classification is not delivery evidence: a gateway 503 can quote a billing
@@ -78,11 +144,8 @@ func workBuddyRequestRefused(body []byte, code int) bool {
 		}
 		for _, key := range []string{"code", "type"} {
 			var text string
-			if json.Unmarshal(node[key], &text) == nil {
-				switch text {
-				case "invalid_request", "invalid_request_error", "invalid_messages", "invalid_tool_history":
-					return true
-				}
+			if json.Unmarshal(node[key], &text) == nil && invalidRequestType(text) {
+				return true
 			}
 		}
 		var nested map[string]json.RawMessage
