@@ -367,7 +367,7 @@ func (p *Pool) assignLocked(uid, region string) (int, *KernelOp, error) {
 		return 0, nil, ErrNoNode
 	}
 
-	target := p.joinableSlotLocked(uid, region, allowed, "", 0)
+	target := p.joinableSlotLocked(uid, region, cands, "", 0)
 
 	if target != nil {
 		p.bindngs[uid] = Binding{SlotID: target.ID, Since: time.Now()}
@@ -419,8 +419,7 @@ func (p *Pool) retargetLocked(slotID, region string) (*KernelOp, error) {
 }
 
 // slotAllowedGroupsLocked 槽上全部账号的允许分组交集。
-// nil = 某账号不受限（或槽上没账号）→ 整体不受限；空 map = 全部受限但
-// 交集为空 → 任何已分组节点都不可用（未分组节点仍可用）。
+// 无约束的账号不影响其他账号的限制。全部不受限时返回 nil，空交集则没有合格节点。
 func (p *Pool) slotAllowedGroupsLocked(slotID string) map[string]bool {
 	if p.groupResolver == nil {
 		return nil
@@ -432,7 +431,7 @@ func (p *Pool) slotAllowedGroupsLocked(slotID string) map[string]bool {
 		}
 		a := p.groupResolver.AllowedProxyGroups(uid)
 		if a == nil {
-			return nil // 该账号不受限：交集即全集
+			continue // 全集与已有约束取交集，保留已有约束
 		}
 		if out == nil {
 			out = make(map[string]bool, len(a))
@@ -481,13 +480,14 @@ func (p *Pool) RemoveSlot(slotID string) int {
 
 // BindingsSnapshot 导出绑定视图（API 用）。
 type BindingView struct {
-	UID    string    `json:"uid"`
-	SlotID string    `json:"slot_id"`
-	Port   int       `json:"port"`
-	NodeID string    `json:"node_id"`
-	Pinned string    `json:"pinned_node_id,omitempty"`
-	Region string    `json:"region"`
-	Since  time.Time `json:"since"`
+	Provider string    `json:"provider"`
+	UID      string    `json:"uid"`
+	SlotID   string    `json:"slot_id"`
+	Port     int       `json:"port"`
+	NodeID   string    `json:"node_id"`
+	Pinned   string    `json:"pinned_node_id,omitempty"`
+	Region   string    `json:"region"`
+	Since    time.Time `json:"since"`
 }
 
 func (p *Pool) Views() (slots []Slot, bindings []BindingView) {
@@ -498,7 +498,7 @@ func (p *Pool) Views() (slots []Slot, bindings []BindingView) {
 	}
 	sort.Slice(slots, func(i, j int) bool { return slots[i].ID < slots[j].ID })
 	for uid, b := range p.bindngs {
-		v := BindingView{UID: uid, SlotID: b.SlotID, Pinned: b.PinnedNodeID, Since: b.Since}
+		v := BindingView{UID: uid, Provider: BindingProvider(uid), SlotID: b.SlotID, Pinned: b.PinnedNodeID, Since: b.Since}
 		if s := p.slots[b.SlotID]; s != nil {
 			v.Port = s.Port
 			v.NodeID = s.NodeID
@@ -912,7 +912,7 @@ func StableNodeID(subID, name string) string {
 	return fmt.Sprintf("node_%s_%s", shortHash(subID+"|"+name), sanitize(name))
 }
 
-func (p *Pool) joinableSlotLocked(uid, region string, allowed map[string]bool, requested string, pending int) *Slot {
+func (p *Pool) joinableSlotLocked(uid, region string, candidates []Node, requested string, pending int) *Slot {
 	// 槽位选择（流量预算模型，v2）：
 	//   剩余预算 = slot_budget_rpm − slotRPM − 节点侧约束 nodeRPM/节点槽数
 	//   热账号（uidRPM 高）只能进剩余预算足够的槽；冷账号可填充。
@@ -920,7 +920,7 @@ func (p *Pool) joinableSlotLocked(uid, region string, allowed map[string]bool, r
 	//   窗口全零（冷启动/重启）时自然退化为旧行为，几分钟内信号出现。
 	// 槽位过滤追加分组约束（D3+D4）：槽位指向的节点必须能服务该 region
 	// 且在该账号允许的分组内。
-	apn := p.store.st.Rules.AccountsPerNode
+	occupancy := p.occupancyLocked()
 	budget := p.store.st.Rules.SlotBudgetRPM
 	if budget <= 0 {
 		budget = 60
@@ -930,23 +930,18 @@ func (p *Pool) joinableSlotLocked(uid, region string, allowed map[string]bool, r
 		uidRPM = float64(budget) / 10 // 冷启动占位：中位数试探，首个窗口后自动修正
 	}
 
+	// Reusing a slot must pass the same physical health, region and group
+	// filters as opening one, even when another provider has spare quota.
+	eligible := make(map[string]bool, len(candidates))
+	for _, n := range candidates {
+		eligible[n.ID] = true
+	}
 	var target *Slot
 	var joinable []*Slot
 	for _, s := range p.slots {
-		if s.Region != region {
-			continue
+		if s.Region == region && s.NodeID != "" && eligible[s.NodeID] {
+			joinable = append(joinable, s)
 		}
-		if s.NodeID == "" {
-			continue
-		}
-		n, alive := p.nodes[s.NodeID]
-		if !alive {
-			continue
-		}
-		if !p.nodeServesRegionLocked(*n, region) || !nodeAllowedGroup(*n, allowed) {
-			continue
-		}
-		joinable = append(joinable, s)
 	}
 	// 评分 = 剩余预算（大者优先）；并列时账号占用少者优先；再并列槽位 ID（确定性）
 	nodeSlotCount := map[string]int{}
@@ -961,22 +956,22 @@ func (p *Pool) joinableSlotLocked(uid, region string, allowed map[string]bool, r
 		return float64(budget) - p.slotRPMLocked(s.ID) - nodeShare
 	}
 	var bestLeft float64
+	var bestCount int
 	for _, s := range joinable {
 		if requested != "" && s.ID != requested {
 			continue
 		}
-		if apn > 0 && p.slotCountLocked(s.ID)+pending >= apn {
+		if !occupancy.available(s.ID, uid, pending) {
 			continue // 硬上限
 		}
 		left := slotBudgetLeft(s)
 		if left < uidRPM {
 			continue // 预算不足以容纳该账号的当前热度
 		}
+		count := occupancy.count(s.ID, uid)
 		if target == nil || left > bestLeft ||
-			(left == bestLeft && p.slotCountLocked(s.ID) < p.slotCountLocked(target.ID)) ||
-			(left == bestLeft && p.slotCountLocked(s.ID) == p.slotCountLocked(target.ID) && s.ID < target.ID) {
-			target = s
-			bestLeft = left
+			(left == bestLeft && (count < bestCount || count == bestCount && s.ID < target.ID)) {
+			target, bestLeft, bestCount = s, left, count
 		}
 	}
 
@@ -1005,22 +1000,16 @@ func (p *Pool) matchImportSlot(uid, region, slot string, allowed map[string]bool
 	if commit || pending < 0 {
 		pending = 0
 	}
-	target := p.joinableSlotLocked(uid, region, allowed, slot, pending)
+	target := p.joinableSlotLocked(uid, region, p.candidatesLocked(region, allowed), slot, pending)
 	if target == nil {
 		return false
 	}
 	if commit && p.groupResolver != nil && !nodeAllowedGroup(*p.nodes[target.NodeID], p.groupResolver.AllowedProxyGroups(uid)) {
 		return false
 	}
-	for _, n := range p.candidatesLocked(region, allowed) {
-		if n.ID != target.NodeID {
-			continue
-		}
-		if commit {
-			p.bindngs[uid] = Binding{SlotID: target.ID, Since: time.Now()}
-			p.persistLocked()
-		}
-		return true
+	if commit {
+		p.bindngs[uid] = Binding{SlotID: target.ID, Since: time.Now()}
+		p.persistLocked()
 	}
-	return false
+	return true
 }

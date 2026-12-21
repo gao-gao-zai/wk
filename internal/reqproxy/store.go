@@ -108,10 +108,11 @@ type Rules struct {
 	MaxLatencyMs    int      `json:"max_latency_ms"`   // 0 = 不检查
 	// LatencySource 分配/摘除用哪份延迟："" 或 "connect" = 连通性测速（HEAD），
 	// "ttfb" = 真实首字测速。没测过首字的节点在 ttfb 模式下不因延迟被排除。
-	LatencySource   string              `json:"latency_source,omitempty"`
-	RegionRules     map[string][]string `json:"region_rules"`      // 账号region → 允许的节点地区；空 = 不区分
-	AccountsPerNode int                 `json:"accounts_per_node"` // 槽位容量硬上限（防预算信号失灵的兜底）；0 = 不限
-	SlotBudgetRPM   int                 `json:"slot_budget_rpm"`   // 槽位流量软预算（每分钟请求数）；0 = 默认 60
+	LatencySource          string              `json:"latency_source,omitempty"`
+	RegionRules            map[string][]string `json:"region_rules"`             // 账号region → 允许的节点地区；空 = 不区分
+	AccountsPerNode        int                 `json:"accounts_per_node"`        // 槽位容量硬上限（防预算信号失灵的兜底）；0 = 不限
+	SeparateProviderCounts bool                `json:"separate_provider_counts"` // 同一槽位内按提供商独立计算账号名额
+	SlotBudgetRPM          int                 `json:"slot_budget_rpm"`          // 槽位流量软预算（每分钟请求数）；0 = 默认 60
 
 	// ---- 自动真实首字测速（TTFBGroup 非空时取代周期连通性 HEAD）----
 	// TTFBGroup 用哪个分组的账号打真实对话；空 = 关闭自动首字测速。

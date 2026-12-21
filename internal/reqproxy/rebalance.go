@@ -40,7 +40,7 @@ func (p *Pool) PlanRebalance() []RebalanceOp {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	apn := p.store.st.Rules.AccountsPerNode
+	occupancy := p.occupancyLocked()
 	budget := p.store.st.Rules.SlotBudgetRPM
 	if budget <= 0 {
 		budget = 60
@@ -189,7 +189,7 @@ func (p *Pool) PlanRebalance() []RebalanceOp {
 			var toSlot string
 			for _, s := range p.slots {
 				if s.NodeID == light && s.Region == region &&
-					(apn <= 0 || p.slotCountLocked(s.ID) < apn) {
+					occupancy.available(s.ID, victim, 0) {
 					toSlot = s.ID
 					break
 				}
@@ -217,13 +217,16 @@ func (p *Pool) ApplyRebalance(ops []RebalanceOp) (int, []KernelOp) {
 	defer p.mu.Unlock()
 	n := 0
 	var kernelOps []KernelOp
+	occupancy := p.occupancyLocked()
 	for _, op := range ops {
 		b, ok := p.bindngs[op.UID]
 		if !ok || b.SlotID != op.FromSlot {
 			continue // 状态已变（并发迁移/解绑），跳过
 		}
 		if op.ToSlot != "" {
-			if _, ok := p.slots[op.ToSlot]; !ok {
+			// Another relay or an earlier move may already have filled the destination.
+			if dst := p.slots[op.ToSlot]; dst == nil || dst.Region != op.Region ||
+				!occupancy.available(op.ToSlot, op.UID, 0) {
 				continue
 			}
 			b.SlotID = op.ToSlot
@@ -241,6 +244,7 @@ func (p *Pool) ApplyRebalance(ops []RebalanceOp) (int, []KernelOp) {
 			kernelOps = append(kernelOps, KernelOp{Kind: "add-slot", SlotID: slotID, Port: port, NodeSpec: node.NodeSpec})
 			b.SlotID = slotID
 		}
+		occupancy.move(op.UID, op.FromSlot, b.SlotID)
 		b.Since = time.Now()
 		p.bindngs[op.UID] = b
 		lastMovedAt[op.UID] = time.Now() // 迁移冷却：10 分钟内不再迁

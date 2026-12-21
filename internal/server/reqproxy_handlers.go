@@ -32,19 +32,45 @@ func (h *Handler) reqproxyEnabled(w http.ResponseWriter) bool {
 
 // ---- config（enabled / 规则） ----
 
+// Older clients omit these fields when replacing the rest of the rules.
+// Pointers distinguish omission from explicitly disabling a feature or budget.
+type reqproxyRulesInput struct {
+	reqproxy.Rules
+	SeparateProviderCounts *bool `json:"separate_provider_counts"`
+	SlotBudgetRPM          *int  `json:"slot_budget_rpm"`
+}
+
+func (r reqproxyRulesInput) resolved(current reqproxy.Rules) reqproxy.Rules {
+	rules := r.Rules
+	rules.SeparateProviderCounts = current.SeparateProviderCounts
+	if r.SeparateProviderCounts != nil {
+		rules.SeparateProviderCounts = *r.SeparateProviderCounts
+	}
+	rules.SlotBudgetRPM = current.SlotBudgetRPM
+	if r.SlotBudgetRPM != nil {
+		rules.SlotBudgetRPM = *r.SlotBudgetRPM
+	}
+	return rules
+}
+
 func (h *Handler) reqproxyConfigGet(w http.ResponseWriter, r *http.Request) {
 	if !h.reqproxyEnabled(w) {
 		return
 	}
 	h.cfg.ReqProxy.View(func(st *reqproxy.State) {
 		rules := st.Rules
+		counts := map[string]int{}
+		for uid := range st.Bindings {
+			counts[reqproxy.BindingProvider(uid)]++
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"enabled":       st.Enabled,
-			"rules":         rules,
-			"subscriptions": len(st.Subscriptions),
-			"manual_nodes":  len(st.ManualNodes),
-			"slots":         len(st.Slots),
-			"bindings":      len(st.Bindings),
+			"enabled":              st.Enabled,
+			"rules":                rules,
+			"subscriptions":        len(st.Subscriptions),
+			"manual_nodes":         len(st.ManualNodes),
+			"slots":                len(st.Slots),
+			"bindings":             len(st.Bindings),
+			"bindings_by_provider": counts,
 		})
 	})
 }
@@ -54,8 +80,8 @@ func (h *Handler) reqproxyConfigPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Enabled *bool           `json:"enabled"`
-		Rules   *reqproxy.Rules `json:"rules"`
+		Enabled *bool               `json:"enabled"`
+		Rules   *reqproxyRulesInput `json:"rules"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式不正确"})
@@ -63,7 +89,7 @@ func (h *Handler) reqproxyConfigPut(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Rules != nil {
 		// 节奏参数越界直接拒绝（Normalize 只兜旧数据，不兜手写 payload）。
-		if err := reqproxy.ValidateTTFBRules(*req.Rules); err != nil {
+		if err := reqproxy.ValidateTTFBRules(req.Rules.Rules); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
@@ -75,7 +101,7 @@ func (h *Handler) reqproxyConfigPut(w http.ResponseWriter, r *http.Request) {
 			st.Enabled = *req.Enabled
 		}
 		if req.Rules != nil {
-			rr := *req.Rules
+			rr := req.Rules.resolved(st.Rules)
 			if rr.IncludeKeywords == nil {
 				rr.IncludeKeywords = []string{}
 			}
@@ -325,7 +351,17 @@ func (h *Handler) reqproxyNodesGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodes := h.cfg.ReqProxy.NodesSnapshot()
-	slots, _ := h.cfg.ReqProxy.Views()
+	slots, bindings := h.cfg.ReqProxy.Views()
+	countsByNode := map[string]map[string]int{}
+	for _, b := range bindings {
+		if b.NodeID == "" {
+			continue
+		}
+		if countsByNode[b.NodeID] == nil {
+			countsByNode[b.NodeID] = map[string]int{}
+		}
+		countsByNode[b.NodeID][b.Provider]++
+	}
 	ttfb := h.cfg.ReqProxy.TTFBResults()
 	pointed := map[string]int{}
 	for _, s := range slots {
@@ -338,14 +374,19 @@ func (h *Handler) reqproxyNodesGet(w http.ResponseWriter, r *http.Request) {
 	healthByNode := h.cfg.ReqProxy.HealthSnapshot()
 	for _, n := range nodes {
 		health := healthByNode[n.ID]
+		counts := countsByNode[n.ID]
+		if counts == nil {
+			counts = map[string]int{}
+		}
 		row := map[string]any{
 			"id": n.ID, "name": n.Name, "protocol": n.Protocol,
 			"source": n.Source, "region": n.Region,
-			"group_id":      n.GroupID,
-			"probed":        n.Probed,
-			"pointed_slots": pointed[n.ID],
-			"requests":      loads[n.ID], // 累计请求数（真实负载）
-			"latency_ms":    health.LatencyMs, "checked_at": health.CheckedAt,
+			"group_id":       n.GroupID,
+			"probed":         n.Probed,
+			"pointed_slots":  pointed[n.ID],
+			"account_counts": counts,
+			"requests":       loads[n.ID], // 累计请求数（真实负载）
+			"latency_ms":     health.LatencyMs, "checked_at": health.CheckedAt,
 			"unhealthy": health.Unhealthy, "unhealthy_until": health.UnhealthyUntil,
 			"fail_streak": health.FailStreak, // >0 且非 unhealthy = 测过但失败（UI 区分"未测"与"失败"）
 		}
@@ -402,8 +443,13 @@ func (h *Handler) reqproxySlotsGet(w http.ResponseWriter, r *http.Request) {
 	}
 	slots, bindings := h.cfg.ReqProxy.Views()
 	bySlot := map[string][]string{}
+	countsBySlot := map[string]map[string]int{}
 	for _, b := range bindings {
 		bySlot[b.SlotID] = append(bySlot[b.SlotID], b.UID)
+		if countsBySlot[b.SlotID] == nil {
+			countsBySlot[b.SlotID] = map[string]int{}
+		}
+		countsBySlot[b.SlotID][b.Provider]++
 	}
 	nodes := map[string]map[string]any{}
 	healthByNode := h.cfg.ReqProxy.HealthSnapshot()
@@ -417,9 +463,14 @@ func (h *Handler) reqproxySlotsGet(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(slots))
 	for _, s := range slots {
+		counts := countsBySlot[s.ID]
+		if counts == nil {
+			counts = map[string]int{}
+		}
 		entry := map[string]any{
 			"id": s.ID, "port": s.Port, "region": s.Region, "since": s.Since,
-			"accounts": bySlot[s.ID],
+			"accounts":       bySlot[s.ID],
+			"account_counts": counts,
 		}
 		if s.NodeID != "" {
 			entry["node_id"] = s.NodeID
@@ -661,11 +712,18 @@ func (h *Handler) reqproxyRulesPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Rules *reqproxy.Rules `json:"rules"`
+		Rules *reqproxyRulesInput `json:"rules"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式不正确"})
 		return
 	}
-	writeJSON(w, http.StatusOK, h.cfg.ReqProxy.PreviewRules(req.Rules))
+	var draft *reqproxy.Rules
+	if req.Rules != nil {
+		h.cfg.ReqProxy.View(func(st *reqproxy.State) {
+			rules := req.Rules.resolved(st.Rules)
+			draft = &rules
+		})
+	}
+	writeJSON(w, http.StatusOK, h.cfg.ReqProxy.PreviewRules(draft))
 }

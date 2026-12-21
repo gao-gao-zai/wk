@@ -5,6 +5,7 @@ import {
 } from 'antd';
 import { ReloadOutlined, PlusOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { createProxyJobTracker, subscriptionUpdate } from '../lib/consoleState';
+import { proxyAccountSummary, proxyRulesDraft, proxySharingPreview } from '../lib/reqProxy';
 
 const { Text, Paragraph } = Typography;
 
@@ -653,6 +654,7 @@ export default function ReqProxy({ api }) {
     { title: '地区', dataIndex: 'region', width: 70, render: v => (v === 'other' ? '-' : v) },
     { title: '来源', dataIndex: 'source', width: 110, ellipsis: true, render: v => (v === 'manual' ? '手动导入' : v) },
     { title: '被指向槽位', dataIndex: 'pointed_slots', width: 100, render: v => (v ? <Tag color={v > 1 ? 'orange' : 'blue'}>{v}</Tag> : '-') },
+    { title: '绑定账号', dataIndex: 'account_counts', width: 170, render: counts => <Text type="secondary" style={{ fontSize: 12 }}>{proxyAccountSummary(counts) || '—'}</Text> },
     { title: '累计请求', dataIndex: 'requests', width: 100, sorter: (a, b) => (a.requests || 0) - (b.requests || 0), render: v => (Number(v || 0) > 0 ? <Text>{Number(v).toLocaleString()}</Text> : <Text type="secondary">-</Text>) },
     { title: '延迟', width: 110, render: (_, n) => nodeStatus(n) },
     {
@@ -701,8 +703,13 @@ export default function ReqProxy({ api }) {
         : <Tag>空槽</Tag>),
     },
     {
-      title: '绑定账号', dataIndex: 'accounts', width: 140,
-      render: accounts => (accounts?.length ? <Tag color="blue">{accounts.length} 个账号</Tag> : <Text type="secondary">无</Text>),
+      title: '绑定账号', dataIndex: 'accounts', width: 180,
+      render: (accounts, slot) => (
+        <Space direction="vertical" size={2}>
+          {accounts?.length ? <Tag color="blue">{accounts.length} 个账号</Tag> : <Text type="secondary">无</Text>}
+          {proxyAccountSummary(slot.account_counts) && <Text type="secondary" style={{ fontSize: 12 }}>{proxyAccountSummary(slot.account_counts)}</Text>}
+        </Space>
+      ),
     },
     {
       title: '操作', width: 150,
@@ -785,7 +792,7 @@ export default function ReqProxy({ api }) {
               <Button loading={!!runningJobs.compact} disabled={busy && !runningJobs.compact} onClick={compactSlots}>整合槽位</Button>
             </Tooltip>
             <Popconfirm title="清空全部槽位和绑定，按当前筛选规则从头重新分配账号？"
-              description="已有 pin 的账号保持不动；期间请求走直连兜底。"
+              description="这会重建槽位，账号出口可能变化。只切换计数模式无需重分配。"
               okText="重分配" cancelText="取消" onConfirm={reassignSlots}>
               <Button danger loading={!!runningJobs.reassign} disabled={busy && !runningJobs.reassign}>重新分配槽位</Button>
             </Popconfirm>
@@ -900,6 +907,7 @@ export default function ReqProxy({ api }) {
                       rowKey="id" size="small"
                       columns={selGroup ? nodeColumns : [nodeColumns[0], nodeGroupCol, ...nodeColumns.slice(1)]}
                       dataSource={visibleNodes}
+                      scroll={{ x: selGroup ? 1480 : 1630 }}
                       rowSelection={{
                         selectedRowKeys: selNodeKeys,
                         onChange: keys => setSelNodeKeys(keys),
@@ -961,7 +969,10 @@ export default function ReqProxy({ api }) {
               : (loadErrors.config ? '请求代理状态暂不可用' : '正在读取请求代理状态…')}</Text>
           </Space>
           {cfg && (
-            <Text type="secondary">订阅 {cfg.subscriptions} · 手动节点 {cfg.manual_nodes} · 槽位 {cfg.slots} · 绑定 {cfg.bindings}</Text>
+            <Space direction="vertical" size={2}>
+              <Text type="secondary">订阅 {cfg.subscriptions} · 手动节点 {cfg.manual_nodes} · 槽位 {cfg.slots} · 绑定 {cfg.bindings}</Text>
+              {proxyAccountSummary(cfg.bindings_by_provider) && <Text type="secondary" style={{ fontSize: 12 }}>{proxyAccountSummary(cfg.bindings_by_provider)}</Text>}
+            </Space>
           )}
           <Button size="small" icon={<ReloadOutlined />} onClick={() => { load(); loadEvents(); }} loading={loading}>刷新</Button>
         </Space>
@@ -1122,6 +1133,7 @@ function RulesTab({ api, cfg, onSaved }) {
         max_latency_ms: cfg.rules.max_latency_ms || 0,
         latency_source: cfg.rules.latency_source === 'ttfb' ? 'ttfb' : 'connect',
         accounts_per_node: cfg.rules.accounts_per_node || 0,
+        separate_provider_counts: cfg.rules.separate_provider_counts === true,
         region_cn: (cfg.rules.region_rules?.cn || []).join(','),
         region_global: (cfg.rules.region_rules?.global || []).join(','),
         ttfb_group: cfg.rules.ttfb_group || '',
@@ -1133,25 +1145,7 @@ function RulesTab({ api, cfg, onSaved }) {
     }
   }, [cfg, form]);
 
-  const draftRules = () => {
-    const v = form.getFieldsValue();
-    return {
-      include_keywords: (v.include_keywords || '').split(',').map(s => s.trim()).filter(Boolean),
-      exclude_keywords: (v.exclude_keywords || '').split(',').map(s => s.trim()).filter(Boolean),
-      max_latency_ms: Number(v.max_latency_ms || 0),
-      latency_source: v.latency_source === 'ttfb' ? 'ttfb' : 'connect',
-      accounts_per_node: Number(v.accounts_per_node || 0),
-      region_rules: {
-        ...(v.region_cn ? { cn: v.region_cn.split(',').map(s => s.trim()).filter(Boolean) } : {}),
-        ...(v.region_global ? { global: v.region_global.split(',').map(s => s.trim()).filter(Boolean) } : {}),
-      },
-      ttfb_group: v.ttfb_group || '',
-      ttfb_interval_seconds: Number(v.ttfb_interval_seconds ?? 60),
-      ttfb_concurrency: Number(v.ttfb_concurrency ?? 1),
-      ttfb_timeout_seconds: Number(v.ttfb_timeout_seconds ?? 60),
-      ttfb_model: (v.ttfb_model || '').trim(),
-    };
-  };
+  const draftRules = () => proxyRulesDraft(form.getFieldsValue(), cfg?.rules);
 
   const doPreview = async () => {
     setPreviewing(true);
@@ -1208,10 +1202,14 @@ function RulesTab({ api, cfg, onSaved }) {
                 { value: 'ttfb', label: '真实首字测速' },
               ]} />
             </Form.Item>
-            <Form.Item name="accounts_per_node" label="共享度：账号/节点（0 = 不限）">
+            <Form.Item name="accounts_per_node" label="账号上限 / 槽位（0 = 不限）">
               <InputNumber min={0} step={1} style={{ width: 120 }} />
             </Form.Item>
           </Space>
+          <Form.Item name="separate_provider_counts" label="按提供商独立计数" valuePropName="checked"
+            extra="每槽上限为 3 时，开启后 WorkBuddy 和 Raccoon 各可绑定 3 个账号，关闭后所有提供商合计 3 个。上限为 0 时不限。流量预算和节点健康仍共享，切换不会自动改绑。">
+            <Switch />
+          </Form.Item>
           <Space size={16} wrap>
             <Form.Item name="region_cn" label="cn 账号允许的节点地区（逗号分隔；空 = 不限）">
               <Input placeholder="HK,JP,SG" style={{ width: 220 }} />
@@ -1265,8 +1263,8 @@ function RulesTab({ api, cfg, onSaved }) {
             </Form.Item>
           </Space>
           <Space size={16} wrap>
-            <Button onClick={doPreview} loading={previewing}>预览模拟结果</Button>
-            <Button type="primary" onClick={apply} loading={saving}>应用规则</Button>
+            <Button onClick={doPreview} loading={previewing} disabled={!cfg?.rules}>预览模拟结果</Button>
+            <Button type="primary" onClick={apply} loading={saving} disabled={!cfg?.rules}>应用规则</Button>
           </Space>
         </Form>
       </Card>
@@ -1285,7 +1283,7 @@ function RulesTab({ api, cfg, onSaved }) {
               地区合格数：{Object.entries(preview.regions || {}).map(([k, v]) => `${k} 区 ${v} 个`).join('；') || '无'}
             </Text>
             <Text type="secondary">
-              共享度预估：{Object.entries(preview.shared_per_node || {}).map(([k, v]) => `${k} 区约 ${v} 账号/节点`).join('；') || '暂无绑定'}
+              平均每节点绑定数预估：{proxySharingPreview(preview)}
             </Text>
             {(preview.notes || []).map((n, i) => <Alert key={i} type="warning" showIcon message={n} />)}
           </Space>

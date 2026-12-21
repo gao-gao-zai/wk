@@ -354,8 +354,12 @@ func (m *Manager) reassignAll() (int, string) {
 	if src == nil {
 		return 0, "账号清单不可用（预热未启用）"
 	}
-	// 1. 清空（ResetSlots 返回 uid→原节点 pin 映射）
-	pins, removeOps := m.pool.ResetSlots()
+	// 1. Combine the prewarm roster with existing lazy provider bindings.
+	regions := map[string]string{}
+	for _, uid := range src.UIDs() {
+		regions[uid] = src.RegionOf(uid)
+	}
+	pins, removeOps := m.pool.resetSlots(regions)
 	// 2. 内核释放全部旧槽端口
 	for _, op := range removeOps {
 		if m.kernel != nil {
@@ -365,17 +369,20 @@ func (m *Manager) reassignAll() (int, string) {
 		}
 	}
 	// 3. 逐个重新分配（Assign 锁内选节点/槽位；返回 op 锁外接内核）
-	uids := src.UIDs()
+	uids := make([]string, 0, len(regions))
+	for uid := range regions {
+		uids = append(uids, uid)
+	}
 	sort.Strings(uids)
 	bound := 0
 	var addOps []KernelOp
 	for _, uid := range uids {
-		region := src.RegionOf(uid)
+		region := regions[uid]
 		if region == "" {
 			region = "cn"
 		}
-		_, op, err := m.pool.Assign(uid, region)
-		if err != nil {
+		port, op, err := m.pool.Assign(uid, region)
+		if err != nil || port == 0 {
 			continue // 无合格节点等：惰性路径兜底
 		}
 		if op != nil && op.Kind == "add-slot" {
@@ -489,13 +496,14 @@ func (m *Manager) ProbeNode(nodeID string) (int64, error) {
 
 // PreviewRules 规则预览（草稿模拟）。
 type RulesPreview struct {
-	Total         int            `json:"total"`
-	Qualified     int            `json:"qualified"`
-	FilteredOut   map[string]int `json:"filtered_out"`    // 原因分布
-	BySource      map[string]int `json:"by_source"`       // 按订阅分组合格数
-	Regions       map[string]int `json:"regions"`         // 各 region 合格节点数
-	SharedPerNode map[string]int `json:"shared_per_node"` // 各 region 每节点账号数预估
-	Notes         []string       `json:"notes"`
+	Total                   int                       `json:"total"`
+	Qualified               int                       `json:"qualified"`
+	FilteredOut             map[string]int            `json:"filtered_out"`    // 原因分布
+	BySource                map[string]int            `json:"by_source"`       // 按订阅分组合格数
+	Regions                 map[string]int            `json:"regions"`         // 各 region 合格节点数
+	SharedPerNode           map[string]int            `json:"shared_per_node"` // 各 region 每节点账号数预估
+	SharedPerNodeByProvider map[string]map[string]int `json:"shared_per_node_by_provider,omitempty"`
+	Notes                   []string                  `json:"notes"`
 }
 
 func (m *Manager) PreviewRules(draft *Rules) *RulesPreview {
@@ -510,13 +518,22 @@ func (m *Manager) PreviewRules(draft *Rules) *RulesPreview {
 	}
 	nodes := m.pool.NodesSnapshot()
 	out.Total = len(nodes)
-	// 各 region 账号数
+	// Keep the aggregate for older clients. The provider breakdown uses the
+	// same binding identities as allocation, including legacy CodeArts keys.
 	regionAccounts := map[string]int{}
+	providerAccounts := map[string]map[string]int{}
 	m.pool.mu.Lock()
+	groupRegions := m.pool.store.st.GroupRegionIndex()
 	for uid, b := range m.pool.bindngs {
-		_ = uid
 		if s := m.pool.slots[b.SlotID]; s != nil {
 			regionAccounts[s.Region]++
+			if draft.SeparateProviderCounts {
+				id := BindingProvider(uid)
+				if providerAccounts[id] == nil {
+					providerAccounts[id] = map[string]int{}
+				}
+				providerAccounts[id][s.Region]++
+			}
 		}
 	}
 	m.pool.mu.Unlock()
@@ -538,16 +555,19 @@ func (m *Manager) PreviewRules(draft *Rules) *RulesPreview {
 			out.FilteredOut["include"]++
 			continue
 		}
-		// 地区规则（两 region 分别统计）
+		// An omitted region rule is unrestricted. A proxy group can still
+		// restrict which account regions can use the node.
 		qualifiedAny := false
-		for region, allowed := range draft.RegionRules {
+		for _, region := range []string{"cn", "global"} {
+			gr := groupRegions[n.GroupID]
+			if gr != "" && gr != RegionAll && gr != region {
+				continue
+			}
+			allowed := draft.RegionRules[region]
 			if len(allowed) == 0 || containsStr(allowed, n.Region) {
 				out.Regions[region]++
 				qualifiedAny = true
 			}
-		}
-		if len(draft.RegionRules) == 0 {
-			qualifiedAny = true
 		}
 		if !qualifiedAny {
 			out.FilteredOut["region"]++
@@ -560,19 +580,33 @@ func (m *Manager) PreviewRules(draft *Rules) *RulesPreview {
 		}
 		out.BySource[src]++
 	}
-	// 共享度预估
-	for region, accounts := range regionAccounts {
-		qn := out.Regions[region]
-		if qn == 0 {
-			continue
-		}
-		out.SharedPerNode[region] = (accounts + qn - 1) / qn
-		if draft.AccountsPerNode > 0 && out.SharedPerNode[region] > draft.AccountsPerNode {
-			out.Notes = append(out.Notes, fmt.Sprintf(
-				"%s 区合格节点不足以按目标 %d 账号/节点容纳 %d 个账号（预估最大 %d/节点）",
-				region, draft.AccountsPerNode, accounts, out.SharedPerNode[region]))
+	// Estimated density per eligible node, not a physical node/IP cap.
+	estimate := func(label string, accounts map[string]int, result map[string]int, warn bool) {
+		for region, count := range accounts {
+			nodes := out.Regions[region]
+			if nodes == 0 {
+				if warn {
+					out.Notes = append(out.Notes, fmt.Sprintf("%s 区%s没有合格节点", region, label))
+				}
+				continue
+			}
+			result[region] = (count + nodes - 1) / nodes
+			if warn && draft.AccountsPerNode > 0 && result[region] > draft.AccountsPerNode {
+				out.Notes = append(out.Notes, fmt.Sprintf(
+					"%s 区%s平均每节点约 %d 个账号，每槽上限 %d，可能需要多个槽位",
+					region, label, result[region], draft.AccountsPerNode))
+			}
 		}
 	}
+	estimate("", regionAccounts, out.SharedPerNode, !draft.SeparateProviderCounts)
+	if draft.SeparateProviderCounts {
+		out.SharedPerNodeByProvider = make(map[string]map[string]int, len(providerAccounts))
+		for id, accounts := range providerAccounts {
+			out.SharedPerNodeByProvider[id] = map[string]int{}
+			estimate(" "+id+" ", accounts, out.SharedPerNodeByProvider[id], true)
+		}
+	}
+	sort.Strings(out.Notes)
 	return out
 }
 

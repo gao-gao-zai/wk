@@ -34,10 +34,26 @@ const browserAccounts=()=>[
    enabled:true,region:'cn',groups:['default'],in_flight:0,balance:10,effective_credits:10,
    capabilities:{actions:['enable','disable','groups','delete','label']}}
 ];
+let proxyRules={accounts_per_node:3,slot_budget_rpm:137},proxyWrites=0,proxyReads=0;
 window.fetch=async (path, opts={})=>{
  const url = new URL(path,location.href), p=url.pathname, q=url.searchParams;
  if(p==='/admin/unlock'){unlock++; identity=2; return json({ok:true});}
  const method=(opts.method||'GET').toUpperCase();
+ if(p==='/admin/reqproxy/config'&&method==='GET'){
+   proxyReads++;
+   return json({enabled:true,rules:proxyRules,subscriptions:0,manual_nodes:1,slots:1,bindings:3,bindings_by_provider:{workbuddy:2,raccoon:1}});
+ }
+ if(p==='/admin/reqproxy/rules/preview'&&method==='POST'){
+   const {rules}=JSON.parse(opts.body);
+   if(!rules.separate_provider_counts||rules.slot_budget_rpm!==137)return json({error:'bad quota preview'},400);
+   return json({total:1,qualified:1,regions:{cn:1},shared_per_node:{cn:3},shared_per_node_by_provider:{workbuddy:{cn:2},raccoon:{cn:1}}});
+ }
+ if(p==='/admin/reqproxy/config'&&method==='PUT'){
+   proxyWrites++;
+   proxyRules=JSON.parse(opts.body).rules;
+   return json({ok:true},200,{'X-WorkBuddy-Management-Commit':'committed'});
+ }
+ if(p.startsWith('/admin/reqproxy/')&&method==='GET')return json({data:[]});
  if(p==='/admin/config'&&method==='POST'){
    configWrites++;const body=JSON.parse(opts.body);
    if(JSON.stringify(body)===JSON.stringify({autoenroll:{min_balance:12}})){
@@ -266,6 +282,22 @@ async function run(){
  await waitUntil(()=>configWrites===3&&contains('当前配置 32')&&button(document,'保存成长并发').disabled,'growth-confirmed-save');
  if(blocked||configWrites!==3)throw Error('config-write-replayed');
  await report('ok-growth-config-read-failure-unknown-and-recovery');
+ location.hash='#/reqproxy';
+ const rulesTab=()=>[...document.querySelectorAll('[role="tab"]')].find(el=>el.innerText.includes('筛选规则'));
+ await waitUntil(()=>rulesTab()&&contains('WorkBuddy 2')&&contains('Raccoon 1'),'proxy-account-counts');
+ rulesTab().click();
+ const toggle=()=>document.getElementById('separate_provider_counts');
+ await waitUntil(()=>toggle()&&toggle().getAttribute('aria-checked')==='false','proxy-default-shared');
+ toggle().click();
+ await waitUntil(()=>toggle().getAttribute('aria-checked')==='true','proxy-toggle');
+ button(document,'预览模拟结果').click();
+ await waitUntil(()=>contains('Raccoon cn 区约 1 账号/节点'),'proxy-provider-preview');
+ if(proxyWrites||proxyRules.separate_provider_counts)throw Error('proxy-preview-saved');
+ const beforeSave=proxyReads;
+ button(document,'应用规则').click();
+ await waitUntil(()=>proxyWrites===1&&proxyReads>beforeSave,'proxy-provider-save');
+ if(!proxyRules.separate_provider_counts||proxyRules.accounts_per_node!==3||proxyRules.slot_budget_rpm!==137)throw Error('proxy-quotas-lost');
+ await report('ok-provider-proxy-occupancy');
  await finish('pass-account-resources');
 }
 window.addEventListener('load',()=>run().catch(e=>finish('fail-'+(/^[a-z0-9-]+$/.test(e.message)?e.message:'unknown'))));
