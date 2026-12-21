@@ -55,9 +55,11 @@ type Options struct {
 	// Shared requires the caller's existing coordination.Store, not FileAuthority.
 	Shared          bool
 	ProtocolFactory func(context.Context, string, string) (Protocol, error)
-	RefreshTimeout  time.Duration
-	LeaseTTL        time.Duration
-	MaxConcurrency  int
+	// ReleaseLoginProxy is idempotent and receives the temporary OAuth session ID.
+	ReleaseLoginProxy func(string) error
+	RefreshTimeout    time.Duration
+	LeaseTTL          time.Duration
+	MaxConcurrency    int
 	// MaxInFlight is an alias for MaxConcurrency for startup configuration.
 	MaxInFlight          int
 	QueueCapacity        int
@@ -213,6 +215,7 @@ type loginSession struct {
 	value      *codearts.OAuthSession
 	busy       bool
 	metadataID string
+	expiry     *time.Timer
 }
 type flight struct {
 	done chan struct{}
@@ -220,14 +223,15 @@ type flight struct {
 }
 
 type Runtime struct {
-	opts         Options
-	mu           sync.Mutex
-	closed       bool
-	wg           sync.WaitGroup
-	logins       map[string]*loginSession
-	flights      map[string]*flight
-	modelFlights map[modelFlightKey]*modelFlight
-	handoffIO    chan struct{}
+	opts                 Options
+	mu                   sync.Mutex
+	closed               bool
+	wg                   sync.WaitGroup
+	logins               map[string]*loginSession
+	pendingLoginReleases map[string]bool
+	flights              map[string]*flight
+	modelFlights         map[modelFlightKey]*modelFlight
+	handoffIO            chan struct{}
 }
 
 // Lease holds no database lock while a request streams.

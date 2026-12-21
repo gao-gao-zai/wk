@@ -144,15 +144,14 @@ func (r *Runtime) BeginLogin(ctx context.Context, redirectURI string) (Login, er
 		return Login{}, ErrLogin
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer func() {
+		r.mu.Unlock()
+		_ = r.retryLoginReleases()
+	}()
 	if r.closed {
 		return Login{}, ErrClosed
 	}
-	for id, s := range r.logins {
-		if r.now().After(s.value.ExpiresAt) && !s.busy {
-			delete(r.logins, id)
-		}
-	}
+	r.collectIdleLoginsLocked()
 	if len(r.logins) >= 100 || r.logins[session.ID] != nil {
 		return Login{}, ErrBusy
 	}
@@ -179,6 +178,9 @@ func (r *Runtime) CompleteLogin(ctx context.Context, sessionID, callbackURL, lab
 		return LoginResult{}, ErrLogin
 	}
 	s.busy = true
+	if s.expiry != nil {
+		s.expiry.Stop()
+	}
 	r.wg.Add(1)
 	trackDone := r.opts.Track()
 	r.mu.Unlock()
@@ -193,6 +195,7 @@ func (r *Runtime) CompleteLogin(ctx context.Context, sessionID, callbackURL, lab
 		opctx, cancel := context.WithTimeout(context.Background(), r.opts.RefreshTimeout)
 		defer cancel()
 		value, err := r.completeLogin(opctx, s, callbackURL, label, models)
+		r.finishLogin(s, err == nil && value.Status == "continue")
 		if err == nil && value.Status == "done" {
 			// OAuth is already committed. Discovery failure must never make a
 			// caller exchange the consumed authorization code again.
@@ -205,13 +208,6 @@ func (r *Runtime) CompleteLogin(ctx context.Context, sessionID, callbackURL, lab
 			}
 			cancelReadback()
 		}
-		r.mu.Lock()
-		if value.Status == "continue" && err == nil && !r.closed {
-			s.busy = false
-		} else {
-			delete(r.logins, sessionID)
-		}
-		r.mu.Unlock()
 		done <- result{value, err}
 	}()
 	select {
@@ -220,6 +216,82 @@ func (r *Runtime) CompleteLogin(ctx context.Context, sessionID, callbackURL, lab
 	case <-ctx.Done():
 		return LoginResult{}, ctx.Err()
 	}
+}
+
+// The worker owns the proxy until exchange and verification finish, even if
+// its HTTP waiter leaves. Only a continuation can reuse that identity.
+func (r *Runtime) finishLogin(s *loginSession, continuation bool) {
+	id := s.value.ID
+	r.mu.Lock()
+	if remaining := s.value.ExpiresAt.Sub(r.now()); continuation && !r.closed && remaining > 0 {
+		s.busy = false
+		s.expiry = time.AfterFunc(remaining, func() {
+			r.mu.Lock()
+			if r.closed || r.logins[id] != s || s.busy {
+				r.mu.Unlock()
+				return
+			}
+			delete(r.logins, id)
+			r.wg.Add(1)
+			r.mu.Unlock()
+			defer r.end()
+			_ = r.releaseLoginProxy(id)
+		})
+		r.mu.Unlock()
+		return
+	}
+	delete(r.logins, id)
+	r.mu.Unlock()
+	_ = r.releaseLoginProxy(id)
+}
+
+// Before the first callback a session has no proxy. Idle continuations
+// own one until expiry or shutdown. Busy sessions belong to their workers.
+func (r *Runtime) collectIdleLoginsLocked() {
+	now := r.now()
+	for id, s := range r.logins {
+		if s.busy || (!r.closed && now.Before(s.value.ExpiresAt)) {
+			continue
+		}
+		if s.expiry != nil {
+			s.expiry.Stop()
+			r.queueLoginReleaseLocked(id)
+		}
+		delete(r.logins, id)
+	}
+}
+
+func (r *Runtime) queueLoginReleaseLocked(id string) {
+	if r.pendingLoginReleases == nil {
+		r.pendingLoginReleases = make(map[string]bool)
+	}
+	r.pendingLoginReleases[id] = true
+}
+
+// Failure must not turn a committed login into a request to replay its code.
+func (r *Runtime) releaseLoginProxy(id string) error {
+	if r.opts.ReleaseLoginProxy == nil {
+		return nil
+	}
+	err := r.opts.ReleaseLoginProxy(id)
+	if err != nil {
+		r.mu.Lock()
+		r.queueLoginReleaseLocked(id)
+		r.mu.Unlock()
+	}
+	return err
+}
+
+func (r *Runtime) retryLoginReleases() error {
+	r.mu.Lock()
+	pending := r.pendingLoginReleases
+	r.pendingLoginReleases = nil
+	r.mu.Unlock()
+	var err error
+	for id := range pending {
+		err = errors.Join(err, r.releaseLoginProxy(id))
+	}
+	return err
 }
 
 func (r *Runtime) completeLogin(ctx context.Context, s *loginSession, callbackURL, label string, models []string) (LoginResult, error) {
@@ -700,17 +772,16 @@ func (r *Runtime) Delete(ctx context.Context, id string) error {
 func (r *Runtime) Shutdown(ctx context.Context) error {
 	r.mu.Lock()
 	r.closed = true
-	for id, s := range r.logins {
-		if !s.busy {
-			delete(r.logins, id)
-		}
-	}
+	r.collectIdleLoginsLocked()
 	r.mu.Unlock()
-	done := make(chan struct{})
-	go func() { r.wg.Wait(); close(done) }()
+	done := make(chan error, 1)
+	go func() {
+		r.wg.Wait()
+		done <- r.retryLoginReleases()
+	}()
 	select {
-	case <-done:
-		return nil
+	case err := <-done:
+		return err
 	case <-ctx.Done():
 		return ctx.Err()
 	}

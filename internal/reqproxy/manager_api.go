@@ -204,13 +204,18 @@ func (m *Manager) UnbindAccount(uid string) error {
 		return err
 	}
 	if b, ok := p.bindngs[uid]; ok {
-		if m.kernel != nil && b.SlotID != "" && p.slotCountLocked(b.SlotID) == 1 {
+		last := b.SlotID != "" && p.slotCountLocked(b.SlotID) == 1
+		if last && m.kernel != nil {
 			if err := m.kernel.RemoveSlot(b.SlotID); err != nil {
 				p.mu.Unlock()
 				return err
 			}
 			delete(m.localPorts, b.SlotID)
 			delete(m.localTargets, b.SlotID)
+		}
+		if last {
+			// A future assignment must create a listener, not reuse a closed one.
+			delete(p.slots, b.SlotID)
 		}
 		delete(p.bindngs, uid)
 		p.persistLocked()
@@ -334,8 +339,8 @@ func (m *Manager) CompactNow() string {
 }
 
 // ReassignNow 全量重分配槽位（"重新分配槽位"按钮，带任务跟踪）：
-// 清空全部槽位/绑定 → 按当前节点池+规则从头分配 → 恢复 pin。
-// 用于规则大改后重排 / 清理历史散乱槽位。端口全量重建。
+// 保留固定出口和活跃登录，按当前节点池和规则重排其余账号。
+// 用于规则大改后重排 / 清理历史散乱槽位。
 func (m *Manager) ReassignNow() string {
 	id, started := TryStartJob("reassign", "重新分配槽位")
 	if !started {
@@ -359,22 +364,30 @@ func (m *Manager) reassignAll() (int, string) {
 	for _, uid := range src.UIDs() {
 		regions[uid] = src.RegionOf(uid)
 	}
-	pins, removeOps := m.pool.resetSlots(regions)
-	// 2. 内核释放全部旧槽端口
+	m.kernMu.Lock()
+	bound, removeOps, err := m.pool.prepareReassignment(regions)
+	if err != nil {
+		m.kernMu.Unlock()
+		return 0, err.Error()
+	}
+	// 2. Release only discarded listeners after the shared commit succeeds.
 	for _, op := range removeOps {
 		if m.kernel != nil {
 			if err := m.kernel.RemoveSlot(op.SlotID); err != nil {
 				m.emit("warn", fmt.Sprintf("重分配：删旧槽 %s 失败: %v", op.SlotID, err))
+				continue
 			}
 		}
+		delete(m.localPorts, op.SlotID)
+		delete(m.localTargets, op.SlotID)
 	}
+	m.kernMu.Unlock()
 	// 3. 逐个重新分配（Assign 锁内选节点/槽位；返回 op 锁外接内核）
 	uids := make([]string, 0, len(regions))
 	for uid := range regions {
 		uids = append(uids, uid)
 	}
 	sort.Strings(uids)
-	bound := 0
 	var addOps []KernelOp
 	for _, uid := range uids {
 		region := regions[uid]
@@ -400,11 +413,7 @@ func (m *Manager) reassignAll() (int, string) {
 			}
 		}
 	}
-	// 5. 恢复 pin（pin 语义是"指定节点"，重分配不该把它丢掉）
-	for uid, nodeID := range pins {
-		m.PinAccount(uid, nodeID)
-	}
-	m.emit("info", fmt.Sprintf("全量重分配完成：%d 个账号，%d 个槽位", bound, len(addOps)))
+	m.emit("info", fmt.Sprintf("全量重分配完成：%d 个账号，新建 %d 个槽位", bound, len(addOps)))
 	return bound, ""
 }
 

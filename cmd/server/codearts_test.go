@@ -4,11 +4,41 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"workbuddy2api/internal/codeartsruntime"
+	"workbuddy2api/internal/reqproxy"
 )
+
+func TestCodeArtsLoginOnlyBindsDuringExchange(t *testing.T) {
+	cfg := reqproxy.DefaultConfig()
+	cfg.StateFile = filepath.Join(t.TempDir(), "proxy.json")
+	m, err := reqproxy.NewManager(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	m.Update(func(st *reqproxy.State) { st.Enabled = true })
+	if _, err := m.ImportManualNodes("http://127.0.0.1:8080", ""); err != nil {
+		t.Fatal(err)
+	}
+	network := &standardCodeArtsTransport{manager: m}
+	defer network.Close()
+	if _, err := network.client(context.Background(), "", "login"); err != nil {
+		t.Fatal(err)
+	}
+	if _, bindings := m.Views(); len(bindings) != 0 {
+		t.Fatal("local URL generation consumed a proxy")
+	}
+	if _, err := network.client(context.Background(), "abc", "login"); err != nil {
+		t.Fatal(err)
+	}
+	if _, bindings := m.Views(); len(bindings) != 1 || bindings[0].UID != "codearts-login-abc" {
+		t.Fatalf("unexpected login bindings: %+v", bindings)
+	}
+}
 
 func TestCodeArtsHandoffQuiescenceRequiresLiveManagementScope(t *testing.T) {
 	if _, err := codeArtsHandoffQuiesce(context.Background()); !errors.Is(err, codeartsruntime.ErrUnavailable) {

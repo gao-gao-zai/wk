@@ -2,12 +2,14 @@
 //
 // 背景：历史 bug（启动窗口期负载并列 + map 随机序）把账号散出大量
 // 同节点重复槽/空槽。Compact 收敛槽位拓扑；ReassignAll 更彻底——
-// 解绑全部账号后从当前节点池+规则重新计算分配（受 apn 容量约束），
+// 保留固定出口和活跃登录，其余账号从当前节点池+规则重新计算分配（受 apn 容量约束），
 // 用于规则大改后一键重排。仅在名额允许时复用同一节点上的槽位。
 package reqproxy
 
 import (
+	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"workbuddy2api/internal/provider"
@@ -74,14 +76,7 @@ func (p *Pool) CompactSlots() (merged int, removed int, addOps []KernelOp, remov
 }
 
 // ResetSlots 清空全部槽位与绑定（PinnedNodeID 保留在返回的 uid→pin 映射里）。
-// 返回需内核执行的 remove 操作（释放端口）。全量重分配的第一步。
 func (p *Pool) ResetSlots() (pins map[string]string, removeOps []KernelOp) {
-	return p.resetSlots(nil)
-}
-
-// The prewarm source contains only WorkBuddy accounts. Capture other providers'
-// existing regions before clearing the bindings in this same transaction.
-func (p *Pool) resetSlots(regions map[string]string) (pins map[string]string, removeOps []KernelOp) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	pins = map[string]string{}
@@ -89,22 +84,73 @@ func (p *Pool) resetSlots(regions map[string]string) (pins map[string]string, re
 		if b.PinnedNodeID != "" {
 			pins[uid] = b.PinnedNodeID
 		}
-		if regions != nil && BindingProvider(uid) != provider.WorkBuddy {
-			if s := p.slots[b.SlotID]; s != nil {
-				regions[uid] = s.Region
-			}
+	}
+	return pins, p.keepSlotsLocked(map[string]Binding{}, map[string]*Slot{})
+}
+
+// A shared relay may be exchanging an OAuth code. Allow the five-minute
+// session plus a final bounded exchange and clock skew before reclaiming it.
+const loginBindingGrace = 10 * time.Minute
+
+// Validate every pin before changing any binding. Keep the actual listeners
+// and count their occupants when assigning the rest of the roster.
+func (p *Pool) prepareReassignment(regions map[string]string) (retained int, removeOps []KernelOp, err error) {
+	p.mu.Lock()
+	defer func() {
+		if e := p.mu.unlockChecked(); e != nil {
+			err = e
+		}
+	}()
+	if p.mu.err != nil {
+		return 0, nil, p.mu.err
+	}
+	bindings := map[string]Binding{}
+	slots := map[string]*Slot{}
+	cutoff := time.Now().Add(-loginBindingGrace)
+	for uid, b := range p.bindngs {
+		s := p.slots[b.SlotID]
+		login := strings.HasPrefix(uid, "codearts-login-")
+		if uid == "codearts-login" || (login && !b.Since.After(cutoff)) {
+			continue
+		}
+		if BindingProvider(uid) != provider.WorkBuddy && s != nil {
+			regions[uid] = s.Region
+		}
+		if b.PinnedNodeID == "" && !login {
+			continue
+		}
+		if s == nil || b.SlotID == "" || s.ID != b.SlotID || s.Port <= 0 || p.nodes[s.NodeID] == nil ||
+			(b.PinnedNodeID != "" && s.NodeID != b.PinnedNodeID) {
+			return 0, nil, fmt.Errorf("账号 %s 的固定节点或登录槽位无效，已取消重分配", uid)
+		}
+		region, listed := regions[uid]
+		if !listed {
+			region = s.Region
+		}
+		if region == "" {
+			region = "cn"
+		}
+		n := *p.nodes[s.NodeID]
+		if !p.nodeServesRegionLocked(n, region) ||
+			(p.groupResolver != nil && !nodeAllowedGroup(n, p.groupResolver.AllowedProxyGroups(uid))) {
+			return 0, nil, fmt.Errorf("账号 %s 的现有出口不符合区域或分组限制，已取消重分配", uid)
+		}
+		bindings[uid], slots[s.ID] = b, s
+		delete(regions, uid)
+	}
+	return len(bindings), p.keepSlotsLocked(bindings, slots), nil
+}
+
+func (p *Pool) keepSlotsLocked(bindings map[string]Binding, slots map[string]*Slot) (removeOps []KernelOp) {
+	for id, s := range p.slots {
+		if slots[id] == nil {
+			removeOps = append(removeOps, KernelOp{Kind: "remove-slot", SlotID: s.ID, Port: s.Port})
 		}
 	}
-	for _, s := range p.slots {
-		removeOps = append(removeOps, KernelOp{Kind: "remove-slot", SlotID: s.ID, Port: s.Port})
-	}
-	p.slots = map[string]*Slot{}
-	p.bindngs = map[string]Binding{}
-	p.nextPort = p.portMin // 端口从头分配（内核 remove 后即释放）
-	// 测速占用的端口不在这次清空范围内（内核 probe 槽还活着），保留登记，
-	// 否则从头分配会把正在测速的端口再发出去。
+	p.slots, p.bindngs = slots, bindings
+	p.nextPort = p.portMin // allocPortLocked skips retained slots and live probes.
 	p.persistLocked()
-	return pins, removeOps
+	return removeOps
 }
 
 // EmptySlots 零账号槽位清单（回收用）。

@@ -97,7 +97,8 @@ func (t *standardCodeArtsTransport) client(ctx context.Context, id, purpose stri
 func (t *standardCodeArtsTransport) accountClient(ctx context.Context, id, purpose string, raccoon bool) (*http.Client, error) {
 	var proxy *url.URL
 	var err error
-	if t.manager != nil {
+	// NewOAuthSession only constructs the local authorization URL.
+	if t.manager != nil && (raccoon || id != "" || purpose != "login") {
 		// A login session reserves its own stable egress identity until the
 		// verified account ID exists. It never borrows a WorkBuddy credential.
 		if raccoon {
@@ -208,6 +209,15 @@ func openCodeArtsWithCollectionChecked(cfg *Config, shared *coordination.Store, 
 			}
 			return codearts.New(protocol)
 		}}
+	if manager != nil {
+		opts.ReleaseLoginProxy = func(sessionID string) error {
+			err := manager.UnbindAccount("codearts-login-" + sessionID)
+			if err != nil {
+				manager.Emit("warn", "CodeArts 登录代理释放失败，将在后续登录或关闭时重试")
+			}
+			return err
+		}
+	}
 	if jobs != nil {
 		bindCodeArtsModelTasks(&opts, jobs)
 	}

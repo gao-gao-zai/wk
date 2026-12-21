@@ -253,6 +253,81 @@ func TestProviderQuotaReassignRestoresOtherProviders(t *testing.T) {
 	}
 }
 
+func TestReassignKeepsPinnedRouteAndRejectsInconsistentPin(t *testing.T) {
+	p := quotaPool(t, 1, true)
+	m := &Manager{store: p.store, pool: p}
+	m.SetAccounts(quotaWorkBuddyRoster{})
+	id := quotaAssign(t, p, "raccoon/x")
+	quotaAssign(t, p, "wb")
+	m.PinAccount("raccoon/x", "a")
+	original := *p.slots[id]
+	p.SetNodes([]NodeSpec{probedNode("a"), probedNode("b")})
+	markHealthy(t, p, "a", 200)
+	markHealthy(t, p, "b", 1)
+	if n, msg := m.reassignAll(); n != 2 || msg != "" {
+		t.Fatalf("reassign %d %q", n, msg)
+	}
+	u, err := m.DialProxy("raccoon/x", "cn")
+	b := p.bindngs["raccoon/x"]
+	if err != nil || u == nil || u.Port() != fmt.Sprint(original.Port) || b.PinnedNodeID != "a" ||
+		b.SlotID != id || p.slots[id] == nil || p.slots[id].NodeID != "a" || p.bindngs["wb"].SlotID != id {
+		t.Fatalf("pinned route changed: %v %v %+v", u, err, b)
+	}
+	if quotaAssign(t, p, "raccoon/y") == id {
+		t.Fatal("retained occupant was not counted")
+	}
+	m.PinAccount("raccoon/x", "b")
+	before, _ := json.Marshal(p.store.st)
+	if n, msg := m.reassignAll(); n != 0 || msg == "" {
+		t.Fatal("inconsistent pin accepted")
+	}
+	after, _ := json.Marshal(p.store.st)
+	if string(before) != string(after) {
+		t.Fatal("invalid pin caused a partial reset")
+	}
+}
+
+func TestReassignReclaimsOnlyStaleLoginBindings(t *testing.T) {
+	p := quotaPool(t, 1, true)
+	m := &Manager{store: p.store, pool: p}
+	m.SetAccounts(quotaWorkBuddyRoster{})
+	quotaAssign(t, p, "codearts-login-live")
+	original := p.bindngs["codearts-login-live"]
+	for _, uid := range []string{"codearts-login", "codearts-login-old", "ca_real", "raccoon/x"} {
+		quotaAssign(t, p, uid)
+	}
+	m.Update(func(st *State) {
+		b := st.Bindings["codearts-login-old"]
+		b.Since = time.Now().Add(-time.Hour)
+		st.Bindings["codearts-login-old"] = b
+	})
+	if n, msg := m.reassignAll(); n != 4 || msg != "" {
+		t.Fatalf("reassign %d %q", n, msg)
+	}
+	if len(p.bindngs) != 4 || p.bindngs["codearts-login-live"] != original ||
+		p.bindngs["ca_real"].SlotID == "" || p.bindngs["raccoon/x"].SlotID == "" || p.bindngs["wb"].SlotID == "" {
+		t.Fatalf("unexpected retained bindings: %+v", p.bindngs)
+	}
+}
+
+func TestUnbindDropsOnlyLastOccupantsSlot(t *testing.T) {
+	p := quotaPool(t, 1, true)
+	m := &Manager{store: p.store, pool: p}
+	id := quotaAssign(t, p, "wb")
+	if quotaAssign(t, p, "codearts-login-live") != id {
+		t.Fatal("expected shared slot")
+	}
+	if err := m.UnbindAccount("codearts-login-live"); err != nil || p.slots[id] == nil {
+		t.Fatalf("shared slot removed: %v", err)
+	}
+	if err := m.UnbindAccount("wb"); err != nil || p.slots[id] != nil {
+		t.Fatalf("closed slot still available: %v", err)
+	}
+	if _, op, err := p.Assign("codearts-login-new", "cn"); err != nil || op == nil || op.Kind != "add-slot" {
+		t.Fatalf("missing new listener: %+v %v", op, err)
+	}
+}
+
 func TestProviderQuotaSharedPostgres(t *testing.T) {
 	db := proxyCoordinator(t)
 	state := DefaultState()

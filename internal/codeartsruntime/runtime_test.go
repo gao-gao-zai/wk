@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"workbuddy2api/internal/credentialstore"
@@ -171,6 +172,94 @@ func seedAccount(t *testing.T, r *Runtime, p *fakeProtocol, id string, nearExpir
 		return nil
 	}); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestLoginProxyContinuationAndCleanup(t *testing.T) {
+	for _, action := range []string{"success", "failure", "expiry", "shutdown", "retry"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, secrets, p := fixtures()
+				p.continuation = true
+				r := testRuntime(t, a, secrets, p)
+				ctx := context.Background()
+				login, err := r.BeginLogin(ctx, "http://127.0.0.1:32123/callback")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var calls atomic.Int32
+				r.opts.ReleaseLoginProxy = func(id string) error {
+					if id != login.SessionID {
+						t.Error("wrong session released")
+					}
+					if calls.Add(1) == 1 && action == "retry" {
+						return ErrUnavailable
+					}
+					return nil
+				}
+				v, err := r.CompleteLogin(ctx, login.SessionID, "first", "", nil)
+				if err != nil || v.Status != "continue" || calls.Load() != 0 {
+					t.Fatalf("continuation lost proxy: %v", err)
+				}
+				want := int32(1)
+				switch action {
+				case "expiry":
+					time.Sleep(time.Hour + time.Second)
+					synctest.Wait()
+				case "shutdown":
+					if err := r.Shutdown(ctx); err != nil {
+						t.Fatal(err)
+					}
+				default:
+					if action == "failure" {
+						p.verifyError = ErrLogin
+					}
+					v, err = r.CompleteLogin(ctx, login.SessionID, "code", "", nil)
+					if action == "failure" && !errors.Is(err, ErrLogin) ||
+						action != "failure" && (err != nil || v.Status != "done") {
+						t.Fatalf("unexpected login result: %s %v", v.Status, err)
+					}
+					if action == "retry" {
+						want = 2
+						if _, err := r.BeginLogin(ctx, "http://127.0.0.1:32123/callback"); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if calls.Load() != want {
+					t.Fatalf("got %d releases, want %d", calls.Load(), want)
+				}
+				if _, err := r.CompleteLogin(ctx, login.SessionID, "code", "", nil); err == nil {
+					t.Fatal("consumed session remained usable")
+				}
+			})
+		})
+	}
+}
+
+func TestLoginProxyOutlivesCancelledWaiter(t *testing.T) {
+	a, secrets, p := fixtures()
+	r := testRuntime(t, a, secrets, p)
+	login, err := r.BeginLogin(context.Background(), "http://127.0.0.1:32123/callback")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := make(chan struct{})
+	r.opts.ProtocolFactory = func(_ context.Context, id, purpose string) (Protocol, error) {
+		<-gate
+		return p, nil
+	}
+	var released atomic.Int32
+	r.opts.ReleaseLoginProxy = func(string) error { released.Add(1); return nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = r.CompleteLogin(ctx, login.SessionID, "code", "", nil)
+	if !errors.Is(err, context.Canceled) || released.Load() != 0 {
+		t.Error("waiter cancellation released the worker's proxy")
+	}
+	close(gate)
+	if err := r.Shutdown(context.Background()); err != nil || released.Load() != 1 {
+		t.Fatalf("worker cleanup: %v, releases %d", err, released.Load())
 	}
 }
 

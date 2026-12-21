@@ -76,6 +76,26 @@ func TestSharedProxyBindingsAndLocalKernelIsolation(t *testing.T) {
 	if ua.Port() == "" || ub.Port() == "" || ua.Hostname() == ub.Hostname() {
 		t.Fatalf("binding or local address differs: %s %s", ua, ub)
 	}
+	// Reassign from one relay while another owns an OAuth exchange. Reuse
+	// the original URLs below so a removed listener cannot be silently recreated.
+	a.PinAccount("same-account", node.ID)
+	login, err := b.DialProxy("codearts-login-active", "cn")
+	if err != nil || login == nil {
+		t.Fatalf("login proxy: %v", err)
+	}
+	a.SetAccounts(shutdownAccounts{})
+	if n, msg := a.reassignAll(); n != 2 || msg != "" {
+		t.Fatalf("shared reassign: %d %q", n, msg)
+	}
+	if after, err := b.DialProxy("codearts-login-active", "cn"); err != nil || after == nil || after.String() != login.String() {
+		t.Fatalf("active login moved: %v %v", after, err)
+	}
+	if err := b.UnbindAccount("codearts-login-active"); err != nil {
+		t.Fatal(err)
+	}
+	if slots, bindings := a.Views(); len(slots) != 1 || len(bindings) != 1 || bindings[0].Pinned != node.ID {
+		t.Fatal("shared cleanup lost the pinned slot or leaked the login slot")
+	}
 	for _, proxy := range []string{ua.String(), ub.String()} {
 		client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(mustParseURL(proxy))}}
 		resp, e := client.Get(up.URL)
