@@ -4,28 +4,56 @@
     阶段一：账单 xlsx(60行/批) + UUIDv1 配对 + 交换修复 → p_in=0.014236 p_cr=0.000285 p_out=0.057009
     本脚本：发送时直接读 usage.credit，**无需配对**，样本量只受你愿意花的积分限制。
 
-设计要点（全部来自前序实测）：
+以下精度和示例属于 WorkBuddy。小浣熊必须显式提供 --precision，可通过 --windows 离线拟合。
   1. credit 与账单同为 0.01 精度 → 用 LP 舍入包络拟合（|y - Xp| <= 0.005 硬约束）。
   2. 舍入误差是**确定性**的 → 靠 token 规模**梯度**取信息，不做重复请求。
   3. 共线性靠**主动设计** cache 状态来消除（冷启动 vs 复用）。
   4. credit=0 的样本仍是有效约束（0 <= Xp <= 0.005），不要丢弃。
 
 用法：
-  python tools/explore/calibrate_live.py --model deepseek-v4.1-flash --budget 1.0
+  python tools/calibrate_live.py --model deepseek-v4.1-flash --budget 1.0
 """
 
 import argparse
+import math
+import os
 import json
 import time
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 from scipy.optimize import linprog
 
 BASE = "http://127.0.0.1:7863"
-KEY = "123"
+KEY = os.environ.get("WORKBUDDY_API_KEY", "")
 CAP = 0.005
+
+
+def parse_usage(u, raccoon=False):
+    names = ("credits_consumed", "credit_consumed", "credits_used", "credit_used",
+             "used_credits", "consumed_credits", "cost_credits", "billable_credits", "credit_cost")
+    camel = tuple(a + b.title() for a, b in (k.split("_") for k in names))
+    credit = next((u[k] for k in ("credit", *names, *camel)
+                   if type(u.get(k)) in (int, float) and math.isfinite(u[k]) and u[k] >= 0), None)
+    if credit is None:
+        raise ValueError("缺少有效的逐笔积分，停止发送")
+    prompt = u.get("prompt_tokens", u.get("input_tokens"))
+    out = u.get("completion_tokens", u.get("output_tokens"))
+    details = u.get("prompt_tokens_details") or u.get("input_tokens_details") or {}
+    hit = u.get("prompt_cache_hit_tokens", u.get("cache_read_input_tokens", details.get("cached_tokens")))
+    if "prompt_cache_miss_tokens" in u:
+        miss = u["prompt_cache_miss_tokens"]
+        if type(prompt) is not int or type(miss) is not int or (hit is not None and prompt - miss != hit):
+            raise ValueError("输入与缓存用量不一致")
+        if hit is None:
+            hit = prompt - miss
+    if hit is None and not raccoon:
+        hit = 0
+    if not all(type(n) is int and n >= 0 for n in (prompt, hit, out)) or hit > prompt:
+        raise ValueError("缺少可靠的输入、缓存或输出用量")
+    return dict(prompt=prompt, hit=hit, miss=prompt-hit, out=out, credit=float(credit),
+                think=u.get("completion_thinking_tokens", 0), cw=u.get("prompt_cache_write_tokens", 0))
 
 
 def call(model, messages, max_tokens, effort=None):
@@ -40,15 +68,24 @@ def call(model, messages, max_tokens, effort=None):
     with urllib.request.urlopen(req, timeout=300) as r:
         resp = json.loads(r.read().decode())
     u = resp.get("usage", {}) or {}
-    return {
-        "prompt": u.get("prompt_tokens", 0),
-        "hit": u.get("prompt_cache_hit_tokens", 0),
-        "miss": u.get("prompt_cache_miss_tokens", 0),
-        "cw": u.get("prompt_cache_write_tokens", 0),
-        "out": u.get("completion_tokens", 0),
-        "think": u.get("completion_thinking_tokens", 0),
-        "credit": float(u.get("credit", 0) or 0),
-    }
+    return parse_usage(u, model.startswith("raccoon/"))
+
+
+def window_samples(document, model):
+    """An exclusive settled balance delta supplies ONE equation for the entire window."""
+    if document.get("model") != model or not document.get("account_id"):
+        raise ValueError("窗口必须来自同一账号和模型")
+    results = []
+    for i, row in enumerate(document["windows"]):
+        if row.get("exclusive") is not True or row.get("settled") is not True:
+            raise ValueError("必须排除其他消费、充值及未结算请求")
+        before, after = row["before"], row["after"]
+        if any(type(v) not in (float, int) or not math.isfinite(v) or v < 0 for v in (before, after)) or after > before:
+            raise ValueError("余额数据无效")
+        usage = parse_usage(dict(prompt_tokens=row["input_tokens"], prompt_cache_hit_tokens=row["cache_read_tokens"],
+                                 completion_tokens=row["output_tokens"], credit=before-after), True)
+        results.append(Sample(f"window-{i+1}", usage["miss"], usage["hit"], usage["out"], usage["credit"]))
+    return results
 
 
 @dataclass
@@ -132,14 +169,26 @@ def build_probe_plan(model, budget):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="deepseek-v4.1-flash")
-    ap.add_argument("--budget", type=float, default=1.0, help="积分预算上限")
+    ap.add_argument("--budget", type=float, default=1.0, help="已知消耗达到预算后停止发送，最后一笔可能超出预算")
     ap.add_argument("--json", default="")
+    ap.add_argument("--precision", type=float, help="上游积分的最小显示步长")
+    ap.add_argument("--windows", help="读取独占余额窗口 JSON，离线拟合，不发送请求")
     args = ap.parse_args()
-
-    print(f"=== 在线标定 {args.model}（预算 {args.budget} 积分）===")
+    raccoon = args.model.startswith("raccoon/")
+    if (raccoon or args.windows) and args.precision is None:
+        ap.error("请显式提供积分精度 --precision")
+    if args.precision is not None and (not math.isfinite(args.precision) or args.precision <= 0):
+        ap.error("积分精度必须为正数")
+    if not args.windows and (not KEY or not math.isfinite(args.budget) or args.budget <= 0):
+        ap.error("在线标定需要 WORKBUDDY_API_KEY 和正数预算")
+    cap = (args.precision or 0.01) * (1 if args.windows else 0.5)
     samples = []
-    spent = 0.0
-    plan = build_probe_plan(args.model, args.budget)
+    if args.windows:
+        with open(args.windows, encoding="utf-8-sig") as f:
+            samples = window_samples(json.load(f), args.model)
+    spent = sum(s.credit for s in samples)
+    plan = [] if args.windows else build_probe_plan(args.model, args.budget)
+    print(f"标定 {args.model}，单样本允许误差 {cap:g} 积分")
 
     print(f"\n{'探针':16s} {'miss':>7s} {'hit':>7s} {'out':>6s} {'think':>6s} {'credit':>8s} {'累计':>8s}")
     print("-" * 70)
@@ -149,9 +198,12 @@ def main():
             continue
         try:
             r = call(args.model, msgs, mt)
+        except ValueError:
+            print(f"{label:16s} 缺少可靠的逐笔费用或用量。停止发送，建议改用 --windows。")
+            return 2
         except Exception as e:
-            print(f"{label:16s} 失败: {str(e)[:40]}")
-            continue
+            print(f"{label:16s} 标定停止，未确认用量或消费 ({type(e).__name__})")
+            return 2
         spent += r["credit"]
         samples.append(Sample(label, r["miss"], r["hit"], r["out"], r["credit"], r["think"]))
         print(f"{label:16s} {r['miss']:7d} {r['hit']:7d} {r['out']:6d} {r['think']:6d} "
@@ -163,15 +215,15 @@ def main():
 
     # ---- 拟合 ----
     print("\n" + "=" * 70)
-    print("拟合（LP 舍入包络，|credit - Xp| <= 0.005）")
+    print(f"拟合（LP 舍入包络，|credit - Xp| <= {cap:g}）")
     print("=" * 70)
     X = np.array([[s.miss / 1000.0, s.hit / 1000.0, s.out / 1000.0] for s in samples])
     y = np.array([s.credit for s in samples])
     names = ["p_in(未缓存)", "p_cr(缓存读)", "p_out(输出)"]
 
-    if len(samples) < 4:
-        print("样本不足，无法拟合")
-        return
+    if len(samples) < 4 or np.linalg.matrix_rank(X) < 3 or not np.any(y > 0):
+        print("样本、独立维度或非零消费不足，无法拟合")
+        return 2
 
     # 共线性
     stds = X.std(axis=0)
@@ -183,7 +235,9 @@ def main():
         cr = np.corrcoef(X.T)
         print(f"相关: miss~hit={cr[0,1]:+.3f} miss~out={cr[0,2]:+.3f} hit~out={cr[1,2]:+.3f}")
 
-    p, viol = lp_fit(X, y)
+    p, viol = lp_fit(X, y, cap)
+    if p is None:
+        return 2
     print(f"\n3 参数: " + "  ".join(f"{n}={v:.6f}" for n, v in zip(names, p)))
     print(f"总越界={viol:.5f}")
     resid = y - X @ p
@@ -193,25 +247,32 @@ def main():
         i = samples.index(s)
         print(f"  {s.label:16s} y={s.credit:5.2f} pred={(X[i]@p):6.3f} res={resid[i]:+7.4f}")
 
-    p0, iv = intervals(X, y)
+    slack = 0 if raccoon else 0.01
+    p0, iv = intervals(X, y, cap=cap, slack=slack)
+    if not iv or not all(math.isfinite(v) for bounds in iv for v in bounds):
+        print("费率区间不可识别，未输出标定文件")
+        return 2
     if iv:
-        print("\n参数区间（允许额外越界 0.01）:")
+        print(f"\n参数区间（允许额外越界 {slack:g}）")
         for nm, (lo, hi), pt in zip(names, iv, p):
             rel = 100 * (hi - lo) / max(pt, 1e-12)
             print(f"  {nm:14s} ∈ [{lo:.6f}, {hi:.6f}]  相对宽={rel:6.1f}%"
                   f"{'  ← 不可识别' if rel > 100 else ''}")
 
-    print("\n与阶段一（离线账单反推）对比:")
-    ref = {"p_in(未缓存)": 0.014236, "p_cr(缓存读)": 0.000285, "p_out(输出)": 0.057009}
-    for nm, v in zip(names, p):
-        r = ref[nm]
-        d = 100 * (v - r) / r if r else float("nan")
-        print(f"  {nm:14s} 在线={v:.6f}  离线={r:.6f}  偏差={d:+7.1f}%")
+    if not raccoon:
+        print("\n与阶段一（离线账单反推）对比:")
+        ref = {"p_in(未缓存)": 0.014236, "p_cr(缓存读)": 0.000285, "p_out(输出)": 0.057009}
+        for nm, v in zip(names, p):
+            r = ref[nm]
+            d = 100 * (v - r) / r if r else float("nan")
+            print(f"  {nm:14s} 在线={v:.6f}  离线={r:.6f}  偏差={d:+7.1f}%")
 
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump({"model": args.model, "n": len(samples), "spent_credits": spent,
                        "rates": dict(zip(names, [float(v) for v in p])),
+                       "points_per_1k": [float(v) for v in p], "error_bound": cap,
+                       "source": "balance_windows" if args.windows else "usage",
                        "total_violation": viol,
                        "residual": {"mae": float(np.abs(resid).mean()),
                                     "max": float(np.abs(resid).max())},
@@ -222,4 +283,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

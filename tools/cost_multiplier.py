@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import json
 import sys
 from pathlib import Path
@@ -87,10 +88,29 @@ def main() -> int:
             pass
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("--yuan", type=float, default=3.3, help="购买价（元）")
-    ap.add_argument("--credits", type=float, default=2000, help="购买积分")
+    ap.add_argument("--yuan", type=float, default=None, help="购买价（元）")
+    ap.add_argument("--credits", type=float, default=None, help="购买积分")
+    ap.add_argument("--calibration", type=Path, help="calibrate_live.py 输出的单模型标定文件")
+    ap.add_argument("--official", nargs=3, type=float, help="每百万 token 的未缓存输入、缓存读、输出牌价（元）")
     args = ap.parse_args()
-
+    if args.calibration:
+        if args.yuan is None or args.credits is None or not args.official:
+            ap.error("单模型成本需指定 --yuan、--credits 和 --official，不能套用默认价格")
+        if any(not math.isfinite(v) or v <= 0 for v in [args.yuan, args.credits, *args.official]):
+            ap.error("价格和购买积分必须为正数")
+        data = json.loads(args.calibration.read_text(encoding="utf-8-sig"))
+        rates = data["points_per_1k"]
+        if len(rates) != 3 or any(type(v) not in (int,float) or not math.isfinite(v) or v < 0 for v in rates):
+            ap.error("标定文件缺少完整的三维费率")
+        ratios = [v * 1000 * args.yuan / args.credits / price for v, price in zip(rates, args.official)]
+        print(data["model"], "未缓存输入 / 缓存读 / 输出", " / ".join(f"{v:.6g}×" for v in ratios))
+        if data.get("total_violation", 0) > 1e-7 or any(v == 0 for v in rates):
+            print("注意，拟合存在越界或零费率，结果仅供参考")
+        return 0
+    if args.official:
+        ap.error("--official 需要 --calibration")
+    args.yuan = 3.3 if args.yuan is None else args.yuan
+    args.credits = 2000 if args.credits is None else args.credits
     p = args.yuan / args.credits
     rates = load_rates()
 
