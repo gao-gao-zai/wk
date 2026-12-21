@@ -25,6 +25,11 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.optimize import linprog
 
+if __package__:
+    from .cost_multiplier import RATE_NAMES, assess_calibration
+else:
+    from cost_multiplier import RATE_NAMES, assess_calibration
+
 BASE = "http://127.0.0.1:7863"
 KEY = os.environ.get("WORKBUDDY_API_KEY", "")
 CAP = 0.005
@@ -219,7 +224,7 @@ def main():
     print("=" * 70)
     X = np.array([[s.miss / 1000.0, s.hit / 1000.0, s.out / 1000.0] for s in samples])
     y = np.array([s.credit for s in samples])
-    names = ["p_in(未缓存)", "p_cr(缓存读)", "p_out(输出)"]
+    names = RATE_NAMES
 
     if len(samples) < 4 or np.linalg.matrix_rank(X) < 3 or not np.any(y > 0):
         print("样本、独立维度或非零消费不足，无法拟合")
@@ -248,16 +253,22 @@ def main():
         print(f"  {s.label:16s} y={s.credit:5.2f} pred={(X[i]@p):6.3f} res={resid[i]:+7.4f}")
 
     slack = 0 if raccoon else 0.01
-    p0, iv = intervals(X, y, cap=cap, slack=slack)
+    _, iv = intervals(X, y, cap=cap, slack=slack)
     if not iv or not all(math.isfinite(v) for bounds in iv for v in bounds):
         print("费率区间不可识别，未输出标定文件")
         return 2
-    if iv:
-        print(f"\n参数区间（允许额外越界 {slack:g}）")
-        for nm, (lo, hi), pt in zip(names, iv, p):
-            rel = 100 * (hi - lo) / max(pt, 1e-12)
-            print(f"  {nm:14s} ∈ [{lo:.6f}, {hi:.6f}]  相对宽={rel:6.1f}%"
-                  f"{'  ← 不可识别' if rel > 100 else ''}")
+    points = [float(v) for v in p]
+    ranges = {nm: {"lo": l, "hi": h} for nm, (l, h) in zip(names, iv)}
+    try:
+        bounds, issues = assess_calibration(points, ranges, viol)
+    except ValueError as exc:
+        print(f"不可可靠定价，{exc}")
+        return 2
+    print(f"\n参数区间（允许额外越界 {slack:g}）")
+    for nm, (lo, hi) in zip(names, bounds):
+        print(f"  {nm:14s} ∈ [{lo:.6f}, {hi:.6f}]")
+    if issues:
+        print("不可可靠定价，请补充样本或核对积分精度。", "、".join(issues))
 
     if not raccoon:
         print("\n与阶段一（离线账单反推）对比:")
@@ -270,16 +281,17 @@ def main():
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump({"model": args.model, "n": len(samples), "spent_credits": spent,
-                       "rates": dict(zip(names, [float(v) for v in p])),
-                       "points_per_1k": [float(v) for v in p], "error_bound": cap,
+                       "rates": dict(zip(names, points)), "pricing_ready": not issues,
+                       "points_per_1k": points, "error_bound": cap,
                        "source": "balance_windows" if args.windows else "usage",
                        "total_violation": viol,
                        "residual": {"mae": float(np.abs(resid).mean()),
                                     "max": float(np.abs(resid).max())},
-                       "intervals": {nm: {"lo": l, "hi": h} for nm, (l, h) in zip(names, iv)},
+                       "intervals": ranges,
                        "samples": [vars(s) for s in samples]},
                       f, ensure_ascii=False, indent=2)
         print(f"\n已写出 {args.json}")
+    return 2 if issues else 0
 
 
 if __name__ == "__main__":

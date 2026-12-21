@@ -49,6 +49,36 @@ OFFICIAL = {
 DIMS = ("in", "cr", "out")
 
 
+RATE_NAMES = ("p_in(未缓存)", "p_cr(缓存读)", "p_out(输出)")
+
+
+def assess_calibration(rates, intervals, violation):
+    """Validate the three named LP bounds without relying on a chosen LP vertex."""
+    def valid(v):
+        return type(v) in (float, int) and math.isfinite(v) and v >= 0
+
+    if not isinstance(rates, list) or len(rates) != 3 or not all(map(valid, rates)):
+        raise ValueError("标定文件缺少完整的三维费率")
+    if not isinstance(intervals, dict) or not valid(violation):
+        raise ValueError("费率区间或总越界值缺失或无效")
+    issues = ["拟合越界"] if violation > 1e-7 else []
+    bounds = []
+    for name, point in zip(RATE_NAMES, rates):
+        pair = intervals.get(name)
+        if not isinstance(pair, dict):
+            raise ValueError(f"{name} 缺少费率区间")
+        lo, hi = pair.get("lo"), pair.get("hi")
+        if not valid(lo) or not valid(hi) or lo > hi:
+            raise ValueError(f"{name} 费率区间无效")
+        if (point < lo and not math.isclose(point, lo, abs_tol=1e-9)) or (
+                point > hi and not math.isclose(point, hi, abs_tol=1e-9)):
+            raise ValueError(f"{name} 点估计超出区间")
+        if point == 0 or lo == 0 or hi >= 2 * lo:
+            issues.append(f"{name} 含零或上限达到下限两倍")
+        bounds.append((lo, hi))
+    return bounds, issues
+
+
 def load_rates() -> dict[str, dict[str, tuple[float, float, float]]]:
     """返回 {model: {bucket: (in, cr, out) 积分/百万}}。"""
     out: dict[str, dict[str, tuple[float, float, float]]] = {}
@@ -98,14 +128,25 @@ def main() -> int:
             ap.error("单模型成本需指定 --yuan、--credits 和 --official，不能套用默认价格")
         if any(not math.isfinite(v) or v <= 0 for v in [args.yuan, args.credits, *args.official]):
             ap.error("价格和购买积分必须为正数")
-        data = json.loads(args.calibration.read_text(encoding="utf-8-sig"))
-        rates = data["points_per_1k"]
-        if len(rates) != 3 or any(type(v) not in (int,float) or not math.isfinite(v) or v < 0 for v in rates):
-            ap.error("标定文件缺少完整的三维费率")
-        ratios = [v * 1000 * args.yuan / args.credits / price for v, price in zip(rates, args.official)]
-        print(data["model"], "未缓存输入 / 缓存读 / 输出", " / ".join(f"{v:.6g}×" for v in ratios))
-        if data.get("total_violation", 0) > 1e-7 or any(v == 0 for v in rates):
-            print("注意，拟合存在越界或零费率，结果仅供参考")
+        try:
+            data = json.loads(args.calibration.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict) or not isinstance(data.get("model"), str) or not data["model"].strip():
+                raise ValueError("缺少模型名")
+            rates = data.get("points_per_1k")
+            bounds, issues = assess_calibration(rates, data.get("intervals"), data.get("total_violation"))
+            factors = [1000 * args.yuan / args.credits / price for price in args.official]
+            if any(not math.isfinite(hi * k) or k <= 0 for (_, hi), k in zip(bounds, factors)):
+                raise ValueError("倍率换算超出数值范围")
+        except (ValueError, OverflowError, OSError) as exc:
+            ap.error(f"不可可靠定价，{exc}")
+        if data.get("pricing_ready", True) is not True and not issues:
+            issues.append("标定文件标记为不可用")
+        print(data["model"], "未缓存输入 / 缓存读 / 输出")
+        print("倍率区间", " / ".join(f"[{lo*k:.6g}×, {hi*k:.6g}×]" for (lo, hi), k in zip(bounds, factors)))
+        if issues:
+            print("不可可靠定价，请补充样本或核对积分精度。", "、".join(issues), file=sys.stderr)
+            return 2
+        print("点估计", " / ".join(f"{v*k:.6g}×" for v, k in zip(rates, factors)))
         return 0
     if args.official:
         ap.error("--official 需要 --calibration")
